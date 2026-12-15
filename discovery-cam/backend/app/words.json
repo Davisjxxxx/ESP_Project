@@ -1,0 +1,22 @@
+[
+  {"id": "shoe", "syllables": ["shoe"], "ipa": ["ʃˈu"], "aliases": ["sneaker", "boot", "sandal", "slipper", "footwear", "croc", "loafer", "trainer", "flip-flop", "flip flop", "clog"], "icon": "1f45f", "cues": ["sh", "round"]},
+  {"id": "key", "syllables": ["key"], "ipa": ["kˈi"], "aliases": ["keychain", "keyring", "keyset"], "icon": "1f511", "cues": ["k", "smile"]},
+  {"id": "cup", "syllables": ["cup"], "ipa": ["kˈʌp"], "aliases": ["mug", "tumbler", "drinking glass", "water glass", "wine glass", "teacup", "beaker"], "icon": "1f964", "cues": ["k", "open", "p"]},
+  {"id": "book", "syllables": ["book"], "ipa": ["bˈʊk"], "aliases": ["notebook", "novel", "textbook", "storybook", "magazine", "journal", "workbook", "cookbook", "comic", "paperback", "hardcover"], "icon": "1f4d5", "cues": ["b", "round", "k"]},
+  {"id": "ball", "syllables": ["ball"], "ipa": ["bˈɔl"], "aliases": ["basketball", "football", "baseball", "volleyball", "softball", "kickball", "dodgeball"], "icon": "26bd", "cues": ["b", "round", "l"]},
+  {"id": "bowl", "syllables": ["bowl"], "ipa": ["bˈOl"], "aliases": ["dish"], "icon": "1f963", "cues": ["b", "round", "l"]},
+  {"id": "hat", "syllables": ["hat"], "ipa": ["hˈæt"], "aliases": ["baseball cap", "knit cap", "swim cap", "beanie", "helmet"], "icon": "1f9e2", "cues": ["h", "open", "t"]},
+  {"id": "sock", "syllables": ["sock"], "ipa": ["sˈɑk"], "aliases": ["stocking"], "icon": "1f9e6", "cues": ["s", "open", "k"]},
+  {"id": "soap", "syllables": ["soap"], "ipa": ["sˈOp"], "aliases": ["hand wash", "handwash", "body wash", "pump bottle"], "icon": "1f9fc", "cues": ["s", "round", "p"]},
+  {"id": "spoon", "syllables": ["spoon"], "ipa": ["spˈun"], "aliases": ["ladle", "teaspoon", "tablespoon"], "icon": "1f944", "cues": ["s", "p", "round", "n"]},
+  {"id": "chair", "syllables": ["chair"], "ipa": ["ʧˈɛɹ"], "aliases": ["armchair", "stool", "seat", "highchair", "recliner", "rocker", "bench"], "icon": "1fa91", "cues": ["ch", "open", "r"]},
+  {"id": "door", "syllables": ["door"], "ipa": ["dˈɔɹ"], "aliases": ["doorway", "doorframe", "doorknob", "entrance", "entryway"], "icon": "1f6aa", "cues": ["t", "round", "r"]},
+  {"id": "milk", "syllables": ["milk"], "ipa": ["mˈɪlk"], "aliases": [], "icon": "1f95b", "cues": ["m", "smile", "l", "k"]},
+  {"id": "apple", "syllables": ["ap", "ple"], "ipa": ["ˈæ", "pəl"], "aliases": [], "icon": "1f34e", "cues": ["open", "p", "l"]},
+  {"id": "lemon", "syllables": ["lem", "on"], "ipa": ["lˈɛ", "mən"], "aliases": [], "icon": "1f34b", "cues": ["l", "open", "m", "n"]},
+  {"id": "paper", "syllables": ["pa", "per"], "ipa": ["pˈA", "pəɹ"], "aliases": ["document", "notepad", "page", "drawing", "card"], "icon": "1f4c4", "cues": ["p", "smile", "r"]},
+  {"id": "window", "syllables": ["win", "dow"], "ipa": ["wˈɪn", "dO"], "aliases": ["windowsill", "windowpane"], "icon": "1fa9f", "cues": ["w", "smile", "n", "t", "round"]},
+  {"id": "toothbrush", "syllables": ["tooth", "brush"], "ipa": ["tˈuθ", "bɹˌʌʃ"], "aliases": [], "icon": "1faa5", "cues": ["t", "round", "th", "b", "r", "open", "sh"]},
+  {"id": "banana", "syllables": ["ba", "na", "na"], "ipa": ["bə", "nˈæ", "nə"], "aliases": [], "icon": "1f34c", "cues": ["b", "n", "open"]},
+  {"id": "teddy bear", "syllables": ["ted", "dy", "bear"], "ipa": ["tˈɛ", "di", " bˈɛɹ"], "aliases": ["teddy", "stuffed bear", "stuffed animal", "plush bear", "plush toy", "stuffed toy", "plushie", "toy bear"], "icon": "1f9f8", "cues": ["t", "open", "smile", "b", "r"]}
+]

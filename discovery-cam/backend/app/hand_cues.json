@@ -1,0 +1,20 @@
+[
+  {"id": "p", "letter": "P", "sounds": "p", "icon": "1f90f", "x": 206, "y": 172, "hint": "Pinched fingers at the lips pop open."},
+  {"id": "b", "letter": "B", "sounds": "b", "icon": "270a", "x": 206, "y": 172, "hint": "Fist at the lips, then open."},
+  {"id": "m", "letter": "M", "sounds": "m", "icon": "1f44c", "x": 206, "y": 172, "hint": "Fingers gently close the lips. Hum."},
+  {"id": "t", "letter": "T", "sounds": "tdɾ", "icon": "1f446", "x": 206, "y": 186, "hint": "Finger taps above the top lip."},
+  {"id": "n", "letter": "N", "sounds": "n", "icon": "1f448", "x": 196, "y": 108, "hint": "Finger on the side of the nose."},
+  {"id": "k", "letter": "K", "sounds": "kɡŋ", "icon": "1f448", "x": 190, "y": 206, "hint": "Finger at the throat."},
+  {"id": "f", "letter": "F", "sounds": "fv", "icon": "1f446", "x": 112, "y": 206, "hint": "Finger to the bottom lip, under the top teeth."},
+  {"id": "s", "letter": "S", "sounds": "sz", "icon": "1f449", "x": 4, "y": 172, "hint": "Finger slides away from the smile, long and thin."},
+  {"id": "sh", "letter": "Sh", "sounds": "ʃʒ", "icon": "261d", "x": 206, "y": 172, "hint": "Finger in front of rounded lips."},
+  {"id": "ch", "letter": "Ch", "sounds": "ʧʤ", "icon": "270a", "x": 212, "y": 120, "hint": "Fist pulls down like a train whistle."},
+  {"id": "h", "letter": "H", "sounds": "h", "icon": "270b", "x": 206, "y": 172, "hint": "Open palm feels the breath."},
+  {"id": "l", "letter": "L", "sounds": "l", "icon": "261d", "x": 206, "y": 186, "hint": "Finger points up as the tongue lifts."},
+  {"id": "r", "letter": "R", "sounds": "ɹɚɝ", "icon": "270a", "x": 4, "y": 172, "hint": "Fist pulls back as the tongue pulls back."},
+  {"id": "w", "letter": "W", "sounds": "w", "icon": "1f44c", "x": 206, "y": 172, "hint": "Fingers circle the lips, then open."},
+  {"id": "th", "letter": "Th", "sounds": "θð", "icon": "1f448", "x": 206, "y": 172, "hint": "Finger in front of the tongue tip."},
+  {"id": "smile", "letter": "", "sounds": "iɪAj", "icon": "1faf1", "x": 4, "y": 172, "hint": "Hand pulls back into a smile."},
+  {"id": "open", "letter": "", "sounds": "æɛɑaʌIWeo", "icon": "1f590", "x": 112, "y": 226, "hint": "Open hand drops with the jaw."},
+  {"id": "round", "letter": "", "sounds": "uʊOɔY", "icon": "1f44c", "x": 4, "y": 172, "hint": "Fingers make a circle for round lips."}
+]

@@ -1,0 +1,39 @@
+"""Stands in for Ollama. A file called `see` says what the next photo shows.
+
+"target" matches any quest, because the real prompt no longer says which word is wanted.
+"slow" does the same after a pause. Anything else is taken as the name of the only object in the photo.
+"""
+import json
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+WORDS = json.loads((Path(__file__).resolve().parents[3] / "backend/app/words.json").read_text(encoding="utf-8"))
+EVERYTHING = [w["id"] for w in WORDS]
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        reply = {}
+        if self.path == "/api/chat":
+            see = Path(sys.argv[2]).read_text().strip()
+            time.sleep(2 if see == "slow" else 0.1)
+            hit = see in ("target", "slow")
+            answer = {"main_object": "a bit of everything" if hit else see, "objects": EVERYTHING if hit else [see]}
+            reply = {"message": {"content": json.dumps(answer)}}
+        data = json.dumps(reply).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except BrokenPipeError:
+            pass
+
+    def log_message(self, *args):
+        pass
+
+
+ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()

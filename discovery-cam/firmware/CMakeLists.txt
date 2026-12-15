@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+if(NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/components/esp32_s3_touch_lcd_3_5b")
+    message(FATAL_ERROR "Run firmware/fetch_vendor.sh first: it downloads Waveshare's board package.")
+endif()
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+project(discovery_cam)
