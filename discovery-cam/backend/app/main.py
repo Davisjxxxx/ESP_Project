@@ -4,13 +4,16 @@ import hmac
 import logging
 import random
 import re
+import time
 from collections import deque
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from . import config, lesson, locator, vision
 
@@ -23,6 +26,8 @@ _vision_slot = asyncio.Semaphore(1)  # one photo on the GPU at a time
 async def lifespan(app: FastAPI):
     if not config.DEVICE_KEY:  # an empty key would let anyone on the network in
         raise RuntimeError("No DEVICE_KEY. Run tools/setup.sh, which creates backend/.env")
+    if config.KEEP_PHOTOS:
+        log.warning("KEEP_PHOTOS is on: every quest photo is saved in %s", Path(config.KEEP_PHOTOS).expanduser())
     app.state.http = httpx.AsyncClient()
     app.state.locator = locator.Locator()
     warmup = asyncio.create_task(_warm_up(app.state.http))
@@ -89,19 +94,30 @@ async def quest_next(skip: str = "", cue: str = ""):
     return await run_in_threadpool(lesson.pack, word)
 
 
+def _keep(jpeg: bytes, quest_id: str):
+    folder = Path(config.KEEP_PHOTOS).expanduser()
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() // 1_000_000 % 1000:03d}-{quest_id}.jpg").write_bytes(jpeg)
+
+
 @app.post("/quest/validate", dependencies=guarded)
 async def quest_validate(request: Request, quest_id: str, attempt: int = Query(1, ge=1, le=99)):
-    """Body is the raw JPEG. Photos are held in memory only and never written to disk."""
+    """Body is the raw JPEG. Photos stay in memory and are never written to disk, unless KEEP_PHOTOS is set."""
     word = lesson.BY_SLUG.get(quest_id)
     if word is None:
         raise HTTPException(404, "Unknown quest")
     jpeg = bytearray()
-    async for chunk in request.stream():
-        jpeg += chunk
-        if len(jpeg) > config.MAX_JPEG_BYTES:
-            raise HTTPException(413, "Photo is too large")
+    try:
+        async for chunk in request.stream():
+            jpeg += chunk
+            if len(jpeg) > config.MAX_JPEG_BYTES:
+                raise HTTPException(413, "Photo is too large")
+    except ClientDisconnect:  # the child went back to Talk while the photo was on its way
+        return Response(status_code=499)
     if jpeg[:3] != b"\xff\xd8\xff" or b"\xff\xd9" not in jpeg[-64:]:
         raise HTTPException(400, "Body is not a complete JPEG")
+    if config.KEEP_PHOTOS:
+        await run_in_threadpool(_keep, bytes(jpeg), quest_id)
 
     try:
         async with asyncio.timeout(config.VISION_TIMEOUT_S):  # includes time spent queuing
@@ -115,7 +131,8 @@ async def quest_validate(request: Request, quest_id: str, attempt: int = Query(1
     else:
         outcome = "practice" if attempt >= config.MAX_TRIES else "retry"
     seen = str(answer.get("main_object", ""))[:40]
-    log.info("quest=%s attempt=%d seen=%r outcome=%s %dms", word, attempt, seen, outcome, answer["ms"])
+    log.info("quest=%s attempt=%d photo=%dKB seen=%r outcome=%s %dms", word, attempt, len(jpeg) // 1024, seen, outcome,
+             answer["ms"])
     return {"outcome": outcome, "seen": seen, "ms": answer["ms"]}
 
 

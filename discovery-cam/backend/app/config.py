@@ -24,9 +24,14 @@ DEVICE_KEY = _get("DEVICE_KEY", "")
 OLLAMA_URL = _get("OLLAMA_URL", "http://127.0.0.1:11434")
 # Use an "-instruct" tag: the bare qwen3-vl tags are slow "thinking" builds.
 VISION_MODEL = _get("VISION_MODEL", "qwen3-vl:4b-instruct")
-VISION_TIMEOUT_S = float(_get("VISION_TIMEOUT_S", "12"))  # must stay below the device's 15 s
+VISION_TIMEOUT_S = float(_get("VISION_TIMEOUT_S", "12"))  # must stay below the device's 20 s, which includes the upload
+# The device sends its full 2560x1920 photo. The model gets a copy with this longest side: 1024 is about 770 image
+# tokens, which fits its 2048-token window and answers fast. Compare sizes with tools/eval_vision.py.
+VISION_SIDE = int(_get("VISION_SIDE", "1024"))
 MAX_TRIES = int(_get("MAX_TRIES", "2"))  # after this many misses, practice the word anyway
-MAX_JPEG_BYTES = 512 * 1024
+MAX_JPEG_BYTES = 2 * 1024 * 1024
+# For judging camera quality only: a folder that keeps every quest photo at full size. Empty = nothing is ever kept.
+KEEP_PHOTOS = _get("KEEP_PHOTOS", "")
 
 MODEL_DIR = Path(_get("MODEL_DIR", str(ROOT / "models")))
 CACHE_DIR = Path(_get("CACHE_DIR", str(ROOT / "cache")))

@@ -4,12 +4,15 @@ The model is never told which word the child is looking for. Small models tend t
 they are asked about, and a wrong "yes" would teach the child the wrong name for something. A wrong
 "no" costs little: one gentle retry, then the word is practiced anyway.
 """
+import asyncio
 import base64
+import io
 import json
 import re
 import time
 
 import httpx
+from PIL import Image, ImageOps
 
 from . import config
 
@@ -58,14 +61,29 @@ def model_settings() -> dict:
             "options": {"temperature": 0, "num_ctx": 2048, "num_predict": 160}}
 
 
+def prepare(jpeg: bytes) -> bytes:
+    """Turn the photo the way up it was taken and shrink it for the model. Shrinking also averages away noise."""
+    try:
+        with Image.open(io.BytesIO(jpeg)) as photo:
+            photo.draft("RGB", (config.VISION_SIDE, config.VISION_SIDE))  # decodes big photos about 4x faster
+            photo = ImageOps.exif_transpose(photo).convert("RGB")
+        photo.thumbnail((config.VISION_SIDE, config.VISION_SIDE), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        photo.save(out, "JPEG", quality=90)
+        return out.getvalue()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
+        raise VisionError(f"unreadable photo: {error}") from error
+
+
 async def look(client: httpx.AsyncClient, jpeg: bytes) -> dict:
     """Return the model's answer plus "ms", the time it took."""
     started = time.monotonic()
+    small = await asyncio.to_thread(prepare, jpeg)
     body = {
         **model_settings(),
         "stream": False,
         "format": SCHEMA,
-        "messages": [{"role": "user", "content": PROMPT, "images": [base64.b64encode(jpeg).decode()]}],
+        "messages": [{"role": "user", "content": PROMPT, "images": [base64.b64encode(small).decode()]}],
     }
     try:
         reply = await client.post(f"{config.OLLAMA_URL}/api/chat", json=body, timeout=config.VISION_TIMEOUT_S)

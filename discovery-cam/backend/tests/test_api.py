@@ -1,15 +1,31 @@
 import asyncio
+import base64
+import io
 import json
 import shutil
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from app import config, lesson, vision
 from app.main import app
 
-JPEG = b"\xff\xd8\xff\xe0" + b"\0" * 2000 + b"\xff\xd9"
+
+
+def photo(w=640, h=480, orientation=None):
+    """White, with a red top left corner. `orientation` is the tag the device writes when it is held another way."""
+    picture = Image.new("RGB", (w, h), "white")
+    picture.paste((255, 0, 0), (0, 0, w // 4, h // 4))
+    out, exif = io.BytesIO(), Image.Exif()
+    if orientation:
+        exif[0x0112] = orientation
+    picture.save(out, "JPEG", exif=exif)
+    return out.getvalue()
+
+
+JPEG = photo()
 pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
 
 
@@ -81,6 +97,47 @@ def test_found(server):
     assert validate(client).json()["outcome"] == "found"
     sent = ollama.requests[0]
     assert sent["messages"][0]["images"]
+
+
+def what_the_model_got(ollama):
+    data = base64.b64decode(ollama.requests[-1]["messages"][0]["images"][0])
+    return Image.open(io.BytesIO(data)).convert("RGB")
+
+
+@pytest.mark.parametrize("orientation,size,corner", [
+    (None, (1024, 768), (10, 10)), (1, (1024, 768), (10, 10)), (6, (768, 1024), (757, 10)),
+    (3, (1024, 768), (1013, 757)), (8, (768, 1024), (10, 1013))])
+def test_full_photo_reaches_the_model_upright_and_small(server, orientation, size, corner):
+    client, ollama = server
+    assert validate(client, body=photo(2560, 1920, orientation)).json()["outcome"] == "found"
+    got = what_the_model_got(ollama)
+    assert got.size == size
+    red, green, _ = got.getpixel(corner)
+    assert red > 200 and green < 60
+
+
+def test_a_small_photo_is_not_blown_up(server):
+    client, ollama = server
+    validate(client)
+    assert what_the_model_got(ollama).size == (640, 480)
+
+
+def test_unreadable_photo_still_leads_to_practice(server):
+    client, ollama = server
+    body = b"\xff\xd8\xff\xe0" + b"\0" * 2000 + b"\xff\xd9"
+    assert validate(client, body=body).json()["outcome"] == "practice"
+    assert not ollama.requests
+
+
+def test_photos_are_kept_only_when_asked(server, monkeypatch, tmp_path):
+    client, _ = server
+    validate(client)
+    folder = tmp_path / "kept"
+    assert not folder.exists()
+    monkeypatch.setattr(config, "KEEP_PHOTOS", str(folder))
+    validate(client)
+    validate(client)
+    assert [p.read_bytes() for p in folder.iterdir()] == [JPEG, JPEG]
 
 
 def test_warmup_matches_photo_runner_settings(server):
