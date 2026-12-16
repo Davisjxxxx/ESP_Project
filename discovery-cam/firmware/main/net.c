@@ -205,12 +205,18 @@ void net_locator_reply(uint32_t id, unsigned phase)
 static int poll_locator(void)
 {
     static uint32_t last;
+    static int misses;
     if (!net_connected()) return 3000;
     const unsigned reply = atomic_load(&s_locator_reply);
     char path[72], body[96];
     snprintf(path, sizeof path, "/locator/poll?ack=%u&phase=%u", reply >> 2, reply & 3);
     const int n = request(path, NULL, 0, body, sizeof body - 1, 1000);
-    if (n <= 0) return last ? 1000 : 8000;
+    if (n <= 0) {
+        // A ring lasts 30 s at most. If the laptop vanished during one, stop checking every second.
+        if (++misses >= 30) last = 0;
+        return last ? 1000 : 8000;
+    }
+    misses = 0;
     body[n] = 0;
     cJSON *root = cJSON_Parse(body);
     const cJSON *id = cJSON_GetObjectItemCaseSensitive(root, "id");
