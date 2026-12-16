@@ -18,7 +18,9 @@ static int64_t real_us(void)
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1000000LL + t.tv_nsec / 1000;
 }
-int64_t esp_timer_get_time(void) { static int64_t start; if (!start) start = real_us(); return (real_us() - start) * SPEED; }
+static int64_t s_start;
+__attribute__((constructor)) static void start_clock(void) { s_start = real_us(); }  // before any thread exists
+int64_t esp_timer_get_time(void) { return (real_us() - s_start) * SPEED; }
 static uint32_t tick_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 static struct timespec deadline(uint32_t sim_ms)
 {
