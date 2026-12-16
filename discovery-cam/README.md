@@ -8,6 +8,10 @@ A two-tab handheld for a child with childhood apraxia of speech.
 
 ![Screens](docs/screens.png)
 
+The screen turns with the device:
+
+![Screens held sideways, and the setup page](docs/screens-sideways.png)
+
 This is a practice aid, not a treatment. Have the child's speech-language pathologist review the lessons first. The list is in `REVIEW_PACKET.md`.
 
 ## Start here
@@ -26,9 +30,19 @@ This creates the device key in `backend/.env`. Keep that file private. Both scri
 ./flash.sh
 ```
 
-Use a 2.4 GHz Wi-Fi network. The script reads the key and proposes the laptop address. To rebuild from source, activate ESP-IDF 5.5.4 and run `./flash.sh --build` instead.
+Run it without options the first time after an update: version 0.2 also changes the memory layout. Use a 2.4 GHz Wi-Fi network. The script reads the key and proposes the laptop address. To rebuild from source, activate ESP-IDF 5.5.4 and run `./flash.sh --build` instead.
 
-**3. Play**
+**3. Set it up, once**
+
+The first start opens a setup page. It takes a minute:
+
+1. Picture upside down? Tap **Flip picture**. Words backwards? Tap **Mirror it**.
+2. Hold the device straight up and tap **This way up**. Turn it right, like a steering wheel, onto its side and tap again. The screen now turns with it.
+3. Tap **Done**.
+
+To come back later, open Talk and hold BOOT for 3 seconds. The page closes by itself after 2 minutes. These choices survive `./flash.sh`.
+
+**4. Play**
 
 ```
 tools/run_server.sh      # leave it open
@@ -43,6 +57,17 @@ On the home laptop, open **Find Discovery Cam** and click **Play sound**. The ca
 The camera needs power, home Wi-Fi and access to the running home server. The laptop offers **Start home server** when the server is offline. A camera in the middle of an upload or lesson may take longer to answer. The window shows **Playing sound** after the device reports completing a chime. A request expires even if the camera is out of range.
 
 Run `backend/.venv/bin/python tools/find_camera.py` to open the same window. Add `ring`, `stop`, or `status` for terminal use. Controls require the device key and a connection from the laptop itself. No new inbound port is needed. The locator uses sound only and does not access the camera sensor.
+
+## Photos
+
+Every photo uses the full sensor: 2560x1920, about 1 MB. The picture on screen is always smaller, because the screen has only 320x480 dots.
+
+After the shutter, the device says **Hold still** for about a second. It uses the gyroscope to pick a steady moment. Good light matters more than anything else.
+
+To look at photos at full size:
+
+- **With a microSD card:** tap the star on a photo. The original goes in the `photos` folder on the card, and a small copy becomes a Talk tile.
+- **Without a card:** add `KEEP_PHOTOS=~/Pictures/Discovery-Cam-test` to `backend/.env` and restart the server. Every quest photo is then saved on the laptop. Remove the line when you have finished testing; without it, photos are never saved.
 
 ## Make it yours
 
@@ -66,6 +91,9 @@ Run `backend/.venv/bin/python tools/find_camera.py` to open the same window. Add
 | It saw the right thing but said to try again | The model may use a different name. Run `tools/eval_vision.py` to see what it says, then add that name to `aliases` in `backend/app/words.json` and restart the server. No re-recording needed. |
 | The camera stays black for several seconds the first time | It is switching itself to a slower, safer speed. Note it for the next code review; the log says `trying 10 MHz`. |
 | A tile is missing | The picture was too large or an unusual format. Run it through `tools/make_tiles.py`. |
+| The camera picture is upside down or backwards | Open Talk, hold BOOT for 3 seconds, then tap **Flip picture** or **Mirror it**. |
+| The screen does not turn, or turns the wrong way | Same page: **This way up**, and follow both steps. It does not turn while lying flat, or while a photo is being checked. |
+| Photos are blurry, but steady and well lit | Wipe the lens and look for a clear protective film. Then try **Set focus** on the setup page. It says whether the camera has a focus motor. |
 | I want the original firmware back | Waveshare keeps it, with instructions, in the [firmware folder](https://github.com/waveshareteam/ESP32-S3-Touch-LCD-3.5B/tree/main/firmware) of their repository. |
 
 ## What is where
@@ -79,6 +107,7 @@ tools/                   setup, tiles, clips, vision check
 sdcard/                  copy what you want onto the microSD card
 docs/PLAN.md             design decisions and contracts
 docs/BRINGUP.md          live test results and remaining hardware checks
+docs/HANDOFF_V0_2.md     what changed in version 0.2, and what to test on the device
 REVIEW_PACKET.md         for the code review
 ```
 

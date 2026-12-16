@@ -82,13 +82,13 @@ All requests carry `X-Device-Key`. Plain HTTP on the home network, no TLS.
 - The lesson is one file: the 2 second pauses are real silence, so nothing can drift.
 - All audio is 16-bit mono WAV, 24 kHz. The player accepts 8 to 48 kHz, so your 16 kHz clips work too.
 
-**`POST /quest/validate?quest_id=banana&attempt=1`** with the raw JPEG as the body (640x480; device caps capture at 128 KB, server accepts up to 512 KB)
+**`POST /quest/validate?quest_id=banana&attempt=1`** with the raw JPEG as the body (2560x1920, about 1 MB, with an EXIF tag for which way up; device buffer 1.25 MB, server accepts up to 2 MB). The server turns it upright and gives the model a copy with a longest side of `VISION_SIDE` (1024)
 
 ```json
 {"outcome": "found", "seen": "banana", "ms": 1240}
 ```
 
-`outcome` is `found`, `retry` or `practice`. If the vision model fails or takes over 12 s, the answer is `practice`. Photos are held in memory only and never saved.
+`outcome` is `found`, `retry` or `practice`. If the vision model fails or takes over 12 s, the answer is `practice`. Unless `KEEP_PHOTOS` is set, photos are held in memory only and never saved.
 
 **`GET /tts/fallback?word=truck`** returns the same pack for any other word. Pronunciation and syllables are worked out automatically, so check them by ear. The device does not call this yet; it is the hook for custom words.
 

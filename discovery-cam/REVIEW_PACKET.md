@@ -44,7 +44,7 @@ State machine: see `docs/PLAN.md`. Logic is in `firmware/main/fsm.c`.
 **Ownership rules to audit against**
 
 1. Only the main task changes state or calls `audio_play`, `audio_stop`, `clip_start`, `clip_stop`.
-2. The camera has one frame. After `EV_FROZEN` exactly one holder calls `viewfinder_release()`: the main task in Snap-to-Show, or the network task as soon as it has copied the photo, before it uploads.
+2. The camera has one frame. After `EV_FROZEN` exactly one holder calls `viewfinder_release()`: the main task in Snap-to-Show, or the network task as soon as the last byte is sent (or the child leaves).
 3. The quest memory is rewritten only when no quest is in use (`s_quest_ready` is false).
 4. Touch callbacks run with the display locked, so they never wait. A full queue drops the tap. The main task never calls `app_post()`, because it is the one that empties the queue.
 5. A buffer passed to `audio_play` stays valid until `EV_AUDIO_DONE` or until `audio_stop()` returns.
@@ -54,10 +54,10 @@ State machine: see `docs/PLAN.md`. Logic is in `firmware/main/fsm.c`.
 | Item | KB | Lifetime |
 |---|---:|---|
 | LVGL frame, 320x480 | 300 | always |
-| Camera JPEG buffer | 128 | always |
+| Camera JPEG buffer, sized for a 5 MP photo | 1,280 | always |
+| Turned copy of the screen | 300 | always |
 | Viewfinder, 2 x 320x240 | 300 | always |
 | Quest pack (packs measured 0.7 to 0.9 MB) | 1,536 | always, one fixed block |
-| Copy of the photo being checked | 128 | always |
 | JSON buffer, two task stacks | 32 | always |
 | Picture tiles, 30 x 31 KB at most | 926 | until the card is read again |
 | Snap-to-Show photo | 357 | from the first snap |
@@ -65,8 +65,9 @@ State machine: see `docs/PLAN.md`. Logic is in `firmware/main/fsm.c`.
 | Clip sound, 12 s at 16 kHz | 384 | one clip (limit 1,024) |
 | Tile sound, typical | 50 | one sound (limit 512) |
 | Wi-Fi, LVGL objects, other (estimate) | 250 | always |
-| **Everything at once** | **5,095 (62%)** | |
-| Brief peak: book reload + 4 MB phone photo | +926, +4,096 | If it does not fit, that tile is skipped |
+| **Everything at once** | **6,419 (78%)** | |
+| Brief peak: photo on its way to the card | +1,000 | If it does not fit, "Could not save" |
+| Brief peak: book reload + phone photo used as a tile | +926, + its file size | If it does not fit, that tile is skipped. `tools/make_tiles.py` avoids this by shrinking them |
 
 No TLS, so no TLS buffers. The 2.5 MB of built-in pictures and sound is read directly from flash.
 
@@ -116,7 +117,7 @@ Sources: [ASHA practice portal on CAS](https://www.asha.org/practice-portal/clin
 - If the laptop's address changes, the device cannot find it. Reserve the address in your router, or run `./flash.sh --wifi` again.
 - The Wi-Fi password and device key are stored unencrypted in the device's flash.
 - Photos cross the home network unencrypted beyond the Wi-Fi's own protection.
-- No battery warning on screen, no volume control, no over-the-air updates.
+- No volume control, no over-the-air updates. The battery warning (under 20%) has not been seen on hardware.
 - Only 6 saved photos. The device never deletes one; remove them on a computer.
 - The picture book is English only, and labels use basic Latin letters.
 
