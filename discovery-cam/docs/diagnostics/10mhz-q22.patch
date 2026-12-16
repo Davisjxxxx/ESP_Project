@@ -1,0 +1,31 @@
+diff --git a/discovery-cam/firmware/main/viewfinder.c b/discovery-cam/firmware/main/viewfinder.c
+index 64fd9a5..ab64988 100644
+--- a/discovery-cam/firmware/main/viewfinder.c
++++ b/discovery-cam/firmware/main/viewfinder.c
+@@ -25,7 +25,7 @@ static uint16_t *s_view[2];
+ // Camera task only.
+ static bool s_full;        // the sensor is at photo size
+ static int s_flips_now;    // what the sensor has been told
+-static int s_quality = 10; // JPEG quality for photos: lower is better and bigger
++static int s_quality = 22; // JPEG quality for photos: lower is better and bigger
+
+ #define PREVIEW_QUALITY 12
+ #define SETTLE_FRAMES 2    // full-size frames thrown away while exposure catches up with the size change
+@@ -34,7 +34,7 @@ static int s_quality = 10; // JPEG quality for photos: lower is better and bigge
+
+ // Waveshare tested 20 MHz, but with raw pixels, not JPEG. If no picture arrives, drop to 10 MHz by itself.
+ // Never use 16 MHz: this driver treats exactly that value as a request for a different DMA mode.
+-#define CLOCK_FAST 20000000
++#define CLOCK_FAST 10000000
+ #define CLOCK_SAFE 10000000
+
+ static void apply_flips(sensor_t *sensor)
+@@ -246,7 +246,7 @@ static void view_task(void *arg)
+         camera_fb_t *frame = esp_camera_fb_get();
+         if (!frame) {
+             if (atomic_load(&s_mode) == PAUSED) continue;  // child already left Camera; do not touch shared I2C now
+-            if (clock == CLOCK_FAST) {  // one miss already means about 8 s without a picture
++            if (clock != CLOCK_SAFE) {  // one miss already means about 8 s without a picture
+                 clock = CLOCK_SAFE;
+                 esp_camera_deinit();     // safe: nobody holds the frame here
+                 const esp_err_t err = sensor_init(clock);
