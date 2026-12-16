@@ -26,5 +26,6 @@ void net_locator_reply(uint32_t id, unsigned phase);
 // It overwrites net_quest(), so call it only when the current quest is finished with.
 void net_load_quest(uint32_t tag);
 const quest_t *net_quest(void);
-// Copies the frozen frame, calls viewfinder_release(), uploads the copy, then posts EV_RESULT_* with this tag.
+// Uploads the frozen photo, calls viewfinder_release() as soon as it is sent, then posts EV_RESULT_* with this tag.
 void net_validate(uint32_t tag, int attempt);
+void net_abandon_photo(void);  // the child has left: stop sending, so the camera is free again at once

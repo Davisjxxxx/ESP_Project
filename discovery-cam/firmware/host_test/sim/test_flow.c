@@ -1,5 +1,5 @@
 // Plays a whole day with the device: the real main.c against the real server, with simulated hardware.
-// Usage: test_flow assets.bin photo.jpg screenshot_dir   (run through run.sh)
+// Usage: test_flow assets.bin work_dir [mash seconds]   (run through run.sh)
 #include "../../main/main.c"
 #include <signal.h>
 #ifdef __SANITIZE_ADDRESS__
@@ -24,11 +24,22 @@ __attribute__((no_sanitize("thread"))) static void quest_name(char out[32])
     for (int i = 0; i < 32; i++) out[i] = id[i];
 }
 static void rest(int sim_ms) { usleep(sim_ms * 1000 / SPEED); }
-static void tap(int x, int y) { sim_touch(x, y, true); rest(150); sim_touch(x, y, false); rest(150); }
+// Positions are given as the person sees them; the glass reports where that is on the panel.
+static void touch(int x, int y, bool down)
+{
+    switch (ui_turned()) {
+    case 1: sim_touch(y, SCREEN_H - 1 - x, down); break;
+    case 2: sim_touch(SCREEN_W - 1 - x, SCREEN_H - 1 - y, down); break;
+    case 3: sim_touch(SCREEN_W - 1 - y, x, down); break;
+    default: sim_touch(x, y, down);
+    }
+}
+static void tap(int x, int y) { touch(x, y, true); rest(150); touch(x, y, false); rest(150); }
 // Wait for a state, then for the screen to be drawn, as a person would.
 #define reach(wanted, sim_ms) do { UNTIL(state() == (wanted), sim_ms); rest(500); } while (0)
 static const char *s_dir;
 static void shot(const char *name) { char p[256]; snprintf(p, sizeof p, "%s/%s.ppm", s_dir, name); rest(200); sim_screenshot(p); }
+__attribute__((no_sanitize("thread"))) static int g_prefs_focus(void) { return *(volatile int16_t *)&g_prefs.focus; }
 static void see(const char *what)  // tells the fake vision model what the next photo shows
 {
     char p[256];
@@ -38,17 +49,199 @@ static void see(const char *what)  // tells the fake vision model what the next 
     fclose(f);
 }
 
-#define TALK 80, 25
-#define CAMERA 240, 25
-#define SHUTTER 160, 440
-#define WANT 210, 430
-#define BACK 50, 430
-#define STAR 284, 36
+#define SIDE (ui_turned() & 1)  // held on its side
+#define TALK (SIDE ? 50 : 80), 25
+#define CAMERA (SIDE ? 170 : 240), 25
+#define SHUTTER (SIDE ? 120 : 160), (SIDE ? 256 : 440)
+#define WANT (SIDE ? 360 : 210), (SIDE ? 100 : 430)
+#define BACK (SIDE ? 360 : 50), (SIDE ? 260 : 430)
+#define STAR (SIDE ? 204 : 284), 36
 #define TEACHER_TALK 30, 28
-#define AGAIN 80, 440
-#define NEXT 240, 440
+#define AGAIN 80, (SIDE ? 212 : 440)
+#define NEXT (SIDE ? 80 : 240), (SIDE ? 282 : 440)
+#define SETUP_FLIP 80, 340
+#define SETUP_MIRROR 240, 340
+#define SETUP_UP 80, 390
+#define SETUP_TURNING 240, 390
+#define SETUP_FOCUS 80, 440
+#define SETUP_DONE 240, 440
 
 static void *app(void *arg) { (void)arg; app_main(); return NULL; }
+
+static void turn_to(int turn)
+{
+    sim_tilt(turn, 0.5f);
+    UNTIL(ui_turned() == turn, 3000);
+    rest(600);
+}
+
+// The sensor is fixed to the case. So however the device is held, the live picture on the glass must keep the
+// sensor's own top left (red) at the top left of the panel. If it does, the picture is upright for the child.
+static void check_live_picture(void)
+{
+    static const int top[4] = {154, 0, 86, 240};
+    const int y = top[ui_turned()] + 8;
+    uint16_t c = 0;
+    const int64_t end = now_ms() + 4000;
+    do {
+        rest(100);
+        c = sim_panel(8, y);
+    } while (((c >> 11) < 28 || (c >> 5 & 63) > 12 || (c & 31) > 6) && now_ms() < end);
+    if ((c >> 11) < 28 || (c >> 5 & 63) > 12 || (c & 31) > 6) fprintf(stderr, "turn %d shows %04x\n", ui_turned(), c);
+    CHECK((c >> 11) >= 28 && (c >> 5 & 63) <= 12 && (c & 31) <= 6);
+}
+
+// What the vision model was really given.
+static void check_seen(const char *want)
+{
+    char p[256], got[32] = "";
+    snprintf(p, sizeof p, "%s/got", s_dir);
+    FILE *f = fopen(p, "r");
+    if (f) { CHECK(fgets(got, sizeof got, f)); fclose(f); }
+    if (strcmp(got, want)) fprintf(stderr, "the model got %s, wanted %s\n", got, want);
+    CHECK(!strcmp(got, want));
+}
+
+// The very first start opens setup by itself. Everything in it must stick.
+static void set_up(void)
+{
+    reach(GROWN_UP_SETUP, 5000);
+    if (getenv("SIM_SLOW_CAMERA")) UNTIL(sim_frames_taken() > 3, 20000);
+    rest(500);
+    shot("flow_setup");
+    CHECK(sim_photo_flips() == 1);             // the new starting point: half a turn from the old picture
+    tap(SETUP_FLIP); rest(300);
+    CHECK(sim_photo_flips() == 2);             // half a turn changes both
+    tap(SETUP_MIRROR); rest(300);
+    CHECK(sim_photo_flips() == 3);
+    tap(SETUP_MIRROR); tap(SETUP_FLIP); rest(300);
+    CHECK(sim_photo_flips() == 1);
+
+    tap(SETUP_FOCUS);
+    rest(9000);
+    shot("flow_setup_focus");
+    CHECK(g_prefs_focus() == (getenv("SIM_FOCUS") ? 639 : FOCUS_NONE));
+
+    sim_tilt(0, 0.3f); rest(1000);
+    tap(SETUP_TURNING);                        // refuses until it knows which way is up
+    tap(SETUP_UP); rest(300);
+    tap(SETUP_UP); rest(300);                  // not turned yet: asks again
+    sim_tilt(1, 0.3f); rest(1500);
+    CHECK(ui_turned() == 0);                   // setup itself never turns
+    tap(SETUP_UP); rest(300);
+    shot("flow_setup_done");
+    sim_tilt(0, 0.3f); rest(1000);
+    tap(SETUP_DONE);
+    reach(AAC_PICTURE_BOOK, 1000);
+    CHECK(sim_frames_out() <= 1);
+    puts("first start and setup: ok");
+}
+
+static void hold_every_way(void)
+{
+    static const char *const seen[4] = {"1024x768 red", "768x1024 blue", "1024x768 yellow", "768x1024 green"};
+    char name[32];
+    for (int i = 1; i <= 4; i++) {
+        const int turn = i % 4;
+        turn_to(turn);
+        uint64_t heard = sim_audio_bytes();
+        snprintf(name, sizeof name, "turn%d_talk", turn); shot(name);
+        tap(80, 120);
+        UNTIL(sim_audio_bytes() > heard + 10000, 3000);
+
+        tap(CAMERA);
+        reach(CAMERA_VIEWFINDER, 2000);
+        check_live_picture();
+        snprintf(name, sizeof name, "turn%d_camera", turn); shot(name);
+        tap(SHUTTER);
+        reach(SNAP_TO_SHOW_OFFLINE, 8000);
+        snprintf(name, sizeof name, "turn%d_snap", turn); shot(name);
+        heard = sim_audio_bytes();
+        tap(WANT);
+        UNTIL(sim_audio_bytes() > heard + 10000, 3000);
+        turn_to((turn + 1) % 4);               // the photo follows when the device is turned to show someone
+        snprintf(name, sizeof name, "turn%d_snap_after", turn); shot(name);
+        tap(BACK);
+        reach(CAMERA_VIEWFINDER, 2000);
+        tap(TALK);
+        reach(AAC_PICTURE_BOOK, 2000);
+    }
+    turn_to(1);
+    sim_tilt(1, 1); rest(3000);
+    CHECK(ui_turned() == 1);                   // laid on the table: stays as it was
+    turn_to(0);
+
+    sim_wifi(true);
+    UNTIL(quest_waiting(), 90000);
+    see("target");
+    for (int turn = 0; turn < 4; turn++) {
+        turn_to(turn);
+        tap(CAMERA);
+        reach(CAMERA_VIEWFINDER, 2000);
+        UNTIL(quest_waiting(), 20000);
+        check_live_picture();
+        snprintf(name, sizeof name, "turn%d_quest", turn); shot(name);
+        tap(SHUTTER);
+        rest(300);
+        snprintf(name, sizeof name, "turn%d_still", turn); shot(name);
+        reach(TEACHER_3X_PLAYBACK, 20000);
+        check_seen(seen[turn]);                // full photo in, upright and sensibly sized picture out
+        UNTIL(teach_phase() == TEACH_LESSON, 20000);
+        rest(800);
+        snprintf(name, sizeof name, "turn%d_teacher", turn); shot(name);
+        UNTIL(teach_phase() == TEACH_DONE, 40000);
+        rest(300);
+        snprintf(name, sizeof name, "turn%d_teacher_done", turn); shot(name);
+        tap(NEXT);
+        reach(CAMERA_VIEWFINDER, 2000);
+        tap(TALK);
+        reach(AAC_PICTURE_BOOK, 2000);
+    }
+    turn_to(0);
+    sim_wifi(false);
+
+    // Shaky hands: it waits for a better moment, but not for ever.
+    tap(CAMERA);
+    reach(CAMERA_VIEWFINDER, 2000);
+    rest(1500);
+    sim_shake(60);
+    tap(SHUTTER);
+    reach(SNAP_TO_SHOW_OFFLINE, 8000);
+    sim_shake(0);
+    tap(BACK);
+    // Walking off while the photo is being taken.
+    rest(1500);
+    tap(SHUTTER);
+    tap(TALK);
+    reach(AAC_PICTURE_BOOK, 1000);
+    tap(CAMERA);
+    reach(CAMERA_VIEWFINDER, 1000);
+    check_live_picture();
+    tap(TALK);
+
+    // BOOT held on the Talk page opens setup; turning can be switched off there.
+    sim_hold_button(true); rest(4000); sim_hold_button(false);
+    reach(GROWN_UP_SETUP, 1000);
+    tap(SETUP_TURNING);
+    tap(SETUP_DONE);
+    reach(AAC_PICTURE_BOOK, 1000);
+    sim_tilt(2, 0.3f); rest(3000);
+    CHECK(ui_turned() == 0);
+    sim_hold_button(true); rest(4000); sim_hold_button(false);
+    reach(GROWN_UP_SETUP, 1000);
+    tap(SETUP_TURNING);
+    tap(SETUP_DONE);
+    UNTIL(ui_turned() == 2, 3000);
+    turn_to(0);
+    sim_battery(12);
+    rest(31000);
+    shot("flow_battery");
+    turn_to(1);
+    shot("turn1_battery");
+    turn_to(0);
+    sim_battery(-1);
+    puts("held every way round: ok");
+}
 
 static void away_from_home(void)
 {
@@ -60,24 +253,26 @@ static void away_from_home(void)
     if (getenv("SIM_SLOW_CAMERA")) UNTIL(sim_frames_taken() > 3, 20000);  // it must fix itself, with nobody touching it
     rest(1500);
     tap(SHUTTER);
-    reach(SNAP_TO_SHOW_OFFLINE, 3000);
+    reach(SNAP_TO_SHOW_OFFLINE, 20000);
     heard = sim_audio_bytes();
     tap(WANT);
     UNTIL(sim_audio_bytes() > heard + 10000, 3000);
     shot("flow_snap");
     CHECK(sim_frames_out() == 1);  // camera stays stopped while the photo is shown
     tap(STAR);
-    UNTIL(access(SD_ROOT "/tiles/9_My photos/1_Photo 1.jpg", F_OK) == 0, 3000);
+    UNTIL(access(SD_ROOT "/tiles/9_My photos/1_Photo 1.jpg", F_OK) == 0, 8000);
+    CHECK(access(SD_ROOT "/photos/Photo_0001.jpg", F_OK) == 0);
     rest(3000);
     tap(BACK);
     reach(CAMERA_VIEWFINDER, 2000);
+    rest(1000);
     sim_press_button();  // the physical shutter works too
-    reach(SNAP_TO_SHOW_OFFLINE, 3000);
+    reach(SNAP_TO_SHOW_OFFLINE, 8000);
     tap(BACK);
     tap(TALK);
     reach(AAC_PICTURE_BOOK, 2000);
     bsp_display_lock(0);
-    CHECK(lv_obj_get_child_count(lv_obj_get_child(lv_obj_get_child(lv_screen_active(), 1), 0)) == 4);  // 3 built-in + photos
+    CHECK(lv_obj_get_child_count(lv_obj_get_child(lv_obj_get_child(lv_screen_active(), 0), 0)) == 4);  // 3 built-in + photos
     bsp_display_unlock();
 }
 
@@ -133,7 +328,7 @@ static void at_home(void)
     quest_name(first);
     see("target");
     tap(SHUTTER);
-    reach(FREEZE_AND_UPLOAD_WIFI, 3000);
+    reach(FREEZE_AND_UPLOAD_WIFI, 8000);
     learn();
     shot("flow_teacher");
     CHECK(sim_frames_out() <= 1);
@@ -154,7 +349,7 @@ static void at_home(void)
     see("a cloud");
     rest(1500);
     tap(SHUTTER);
-    reach(FREEZE_AND_UPLOAD_WIFI, 3000);
+    reach(FREEZE_AND_UPLOAD_WIFI, 8000);
     reach(CAMERA_VIEWFINDER, 20000);
     rest(1500);
     tap(SHUTTER);
@@ -191,7 +386,7 @@ static void at_home(void)
     rest(1500);
     see("slow");
     tap(SHUTTER);
-    reach(FREEZE_AND_UPLOAD_WIFI, 3000);
+    reach(FREEZE_AND_UPLOAD_WIFI, 8000);
     tap(TALK);
     reach(AAC_PICTURE_BOOK, 1000);
     tap(CAMERA);
@@ -208,14 +403,14 @@ static void at_home(void)
     rest(2500);
     see("slow");
     tap(SHUTTER);
-    reach(FREEZE_AND_UPLOAD_WIFI, 5000);
+    reach(FREEZE_AND_UPLOAD_WIFI, 8000);
     sim_wifi(false);
     learn();
     tap(NEXT);
     reach(CAMERA_VIEWFINDER, 2000);
     rest(1500);
     tap(SHUTTER);
-    reach(SNAP_TO_SHOW_OFFLINE, 3000);  // and now it is a plain camera again
+    reach(SNAP_TO_SHOW_OFFLINE, 8000);  // and now it is a plain camera again
     tap(BACK);
     tap(TALK);
 }
@@ -235,8 +430,12 @@ static void mash(int sim_seconds)
         sim_touch(x, y, false);
         rest(20 + rand_r(&seed) % 200);
         if (rand_r(&seed) % 10 == 0) sim_press_button();
+        if (rand_r(&seed) % 12 == 0) sim_tilt(rand_r(&seed) % 4, (rand_r(&seed) % 10) / 10.0f);
+        if (rand_r(&seed) % 15 == 0) sim_shake(rand_r(&seed) % 3 * 20);
         CHECK(sim_frames_out() <= 1);
     }
+    sim_shake(0);
+    if (!getenv("SIM_NO_MOTION")) turn_to(0);
     // Whatever state that left behind, talking works within a second.
     for (int i = 0; i < 3 && state() != AAC_PICTURE_BOOK; i++) { tap(BACK); tap(TEACHER_TALK); tap(TALK); }
     reach(AAC_PICTURE_BOOK, 1000);
@@ -256,6 +455,9 @@ static void *flood(void *arg)  // an excited child keeps the event queue full th
 }
 static void without_speaker(void)
 {
+    reach(GROWN_UP_SETUP, 5000);
+    tap(SETUP_DONE);
+    reach(AAC_PICTURE_BOOK, 2000);
     sim_wifi(true);
     for (int i = 0; i < 6; i++) tap(80, 120);  // while the speaker is still failing to start
     UNTIL(quest_waiting(), 90000);
@@ -280,9 +482,9 @@ static void stuck(int sig) { (void)sig; fprintf(stderr, "DEADLOCK: no progress\n
 
 int main(int argc, char **argv)
 {
-    CHECK(argc >= 4);
-    s_dir = argv[3];
-    const int mash_s = argc > 4 ? atoi(argv[4]) : 300;
+    CHECK(argc >= 3);
+    s_dir = argv[2];
+    const int mash_s = argc > 3 ? atoi(argv[3]) : 300;
     signal(SIGALRM, stuck);
     alarm(getenv("SIM_NO_SPEAKER") ? 60 : 900);
     FILE *f = fopen(argv[1], "rb");
@@ -292,7 +494,10 @@ int main(int argc, char **argv)
     sim_assets = aligned_alloc(16, (sim_assets_size + 15) & ~15u);
     CHECK(fread(sim_assets, 1, sim_assets_size, f) == sim_assets_size);
     fclose(f);
-    sim_load_photo(argv[2]);
+    char small[256], full[256];
+    snprintf(small, sizeof small, "%s/preview.jpg", s_dir);
+    snprintf(full, sizeof full, "%s/full.jpg", s_dir);
+    sim_load_photo(small, full);
     pthread_t t;
     pthread_create(&t, NULL, app, NULL);
     rest(getenv("SIM_NO_SPEAKER") ? 300 : 3000);
@@ -301,6 +506,15 @@ int main(int argc, char **argv)
         puts("broken speaker: ok");
         fflush(stdout);
         _exit(0);
+    }
+    if (getenv("SIM_NO_MOTION")) {             // the motion chip is dead: everything else still works, upright
+        reach(GROWN_UP_SETUP, 5000);
+        tap(SETUP_UP);
+        tap(SETUP_DONE);
+        reach(AAC_PICTURE_BOOK, 2000);
+    } else {
+        set_up();
+        hold_every_way();
     }
     shot("flow_boot");
     away_from_home();

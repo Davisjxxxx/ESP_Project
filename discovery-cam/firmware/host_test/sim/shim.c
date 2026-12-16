@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <jpeglib.h>
+#include <math.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <sys/socket.h>
@@ -181,6 +182,33 @@ esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *size)
     const char *v = !strcmp(key, "server") ? getenv("SIM_SERVER") : !strcmp(key, "key") ? "secret" : "home";
     return v && snprintf(out, *size, "%s", v) < (int)*size ? ESP_OK : ESP_FAIL;
 }
+// One setup-screen blob, as the prefs partition would hold it.
+static uint8_t s_blob[64];
+static size_t s_blob_size;
+esp_err_t nvs_flash_init_partition(const char *l) { (void)l; return ESP_OK; }
+esp_err_t nvs_flash_erase_partition(const char *l) { (void)l; s_blob_size = 0; return ESP_OK; }
+esp_err_t nvs_open_from_partition(const char *l, const char *s, int m, nvs_handle_t *out)
+{
+    (void)l; (void)s;
+    if (m == NVS_READONLY && !s_blob_size) return ESP_FAIL;
+    *out = 2;
+    return ESP_OK;
+}
+esp_err_t nvs_get_blob(nvs_handle_t h, const char *k, void *out, size_t *size)
+{
+    (void)h; (void)k;
+    if (s_blob_size > *size) return ESP_FAIL;
+    memcpy(out, s_blob, *size = s_blob_size);
+    return ESP_OK;
+}
+esp_err_t nvs_set_blob(nvs_handle_t h, const char *k, const void *d, size_t n)
+{
+    (void)h; (void)k;
+    if (n > sizeof s_blob) return ESP_FAIL;
+    memcpy(s_blob, d, s_blob_size = n);
+    return ESP_OK;
+}
+esp_err_t nvs_commit(nvs_handle_t h) { (void)h; return ESP_OK; }
 esp_err_t esp_event_handler_register(esp_event_base_t b, int32_t id, void (*f)(void *, esp_event_base_t, int32_t, void *), void *arg)
 {
     (void)b; (void)id; (void)arg;
@@ -280,27 +308,56 @@ void esp_http_client_cleanup(esp_http_client_handle_t h) { if (h->fd >= 0) close
 
 // ---------------------------------------------------------------- Camera: one buffer, like the real driver
 
-static uint8_t *s_photo;
-static size_t s_photo_size;
+static struct { uint8_t *data; size_t size; } s_photo[2];  // preview, full
 static camera_fb_t s_fb;
-static atomic_int s_out;
+static atomic_int s_out, s_flips, s_size_now, s_size_next, s_quality, s_lens;
 static atomic_uint s_taken;
 uint32_t sim_frames_taken(void) { return atomic_load(&s_taken); }
-static sensor_t s_sensor;
+int sim_photo_flips(void) { return atomic_load(&s_flips); }
 
-void sim_load_photo(const char *path)
+static int set_vflip(sensor_t *s, int on) { (void)s; atomic_store(&s_flips, (atomic_load(&s_flips) & 1) | (on ? 2 : 0)); return 0; }
+static int set_hmirror(sensor_t *s, int on) { (void)s; atomic_store(&s_flips, (atomic_load(&s_flips) & 2) | (on ? 1 : 0)); return 0; }
+static int set_quality(sensor_t *s, int q) { (void)s; atomic_store(&s_quality, q); return 0; }
+static int set_framesize(sensor_t *s, framesize_t f) { (void)s; atomic_store(&s_size_next, f); return 0; }
+static int get_reg(sensor_t *s, int reg, int mask)
 {
-    FILE *f = fopen(path, "rb");
-    fseek(f, 0, SEEK_END);
-    s_photo_size = ftell(f);
-    rewind(f);
-    s_photo = malloc(s_photo_size);
-    s_photo_size = fread(s_photo, 1, s_photo_size, f);
-    fclose(f);
-    s_fb.buf = malloc(s_photo_size);
+    (void)s;
+    const int lens = atomic_load(&s_lens);
+    return (reg == 0x3602 ? (lens & 15) << 4 : lens >> 4) & mask;
+}
+static int set_reg(sensor_t *s, int reg, int mask, int value)
+{
+    const int whole = (get_reg(s, reg, 0xFF) & ~mask) | (value & mask), lens = atomic_load(&s_lens);
+    if (reg == 0x3602) atomic_store(&s_lens, (lens & 0x3F0) | whole >> 4);
+    if (reg == 0x3603) atomic_store(&s_lens, (lens & 0x00F) | (whole & 0x3F) << 4);
+    return 0;
+}
+static sensor_t s_sensor = {set_vflip, set_hmirror, set_quality, set_framesize, set_reg, get_reg};
+
+void sim_load_photo(const char *small, const char *full)
+{
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(i ? full : small, "rb");
+        if (!f) { perror(i ? full : small); exit(1); }
+        fseek(f, 0, SEEK_END);
+        s_photo[i].size = ftell(f);
+        rewind(f);
+        s_photo[i].data = malloc(s_photo[i].size);
+        s_photo[i].size = fread(s_photo[i].data, 1, s_photo[i].size, f);
+        fclose(f);
+    }
+    s_fb.buf = malloc(CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE);
 }
 static atomic_int s_xclk;
-esp_err_t esp_camera_init(const camera_config_t *c) { atomic_store(&s_xclk, c->xclk_freq_hz); return c->fb_count == 1 ? ESP_OK : ESP_FAIL; }
+esp_err_t esp_camera_init(const camera_config_t *c)
+{
+    atomic_store(&s_xclk, c->xclk_freq_hz);
+    atomic_store(&s_quality, c->jpeg_quality);
+    atomic_store(&s_size_now, c->frame_size);
+    atomic_store(&s_size_next, c->frame_size);
+    atomic_store(&s_flips, 0);
+    return c->fb_count == 1 ? ESP_OK : ESP_FAIL;
+}
 esp_err_t esp_camera_deinit(void)
 {
     if (atomic_load(&s_out)) { fprintf(stderr, "camera shut down while a frame is held\n"); abort(); }
@@ -313,9 +370,24 @@ camera_fb_t *esp_camera_fb_get(void)
     if (getenv("SIM_SLOW_CAMERA") && atomic_load(&s_xclk) > 10000000) { usleep(8000000 / SPEED); return NULL; }
     for (int i = 0; atomic_load(&s_out) && i < 400; i++) usleep(10000 / SPEED);
     if (atomic_load(&s_out)) return NULL;  // what the driver does when the app never gave the buffer back
-    usleep(66000 / SPEED);
-    memcpy(s_fb.buf, s_photo, s_photo_size);  // the sanitizers flag this if anyone still reads the old frame
-    s_fb.len = s_photo_size;
+    // A frame already on its way when the size changed still arrives at the old size.
+    int full = atomic_exchange(&s_size_now, atomic_load(&s_size_next));
+    // A frame that overflows its buffer is dropped and the driver goes on to the next one, for up to 4 s.
+    for (int ms = 0; full && getenv("SIM_BUSY_SCENE") && atomic_load(&s_quality) < 16; ms += 250) {
+        if (ms >= 4000) return NULL;
+        usleep(250000 / SPEED);
+        full = atomic_exchange(&s_size_now, atomic_load(&s_size_next));
+    }
+    usleep((full ? 250000 : 66000) / SPEED);
+    size_t size = s_photo[full].size;
+    if (size > CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE) { fprintf(stderr, "test photo is too big\n"); abort(); }
+    memcpy(s_fb.buf, s_photo[full].data, size);  // the sanitizers flag this if anyone still reads the old frame
+    if (!full && getenv("SIM_FOCUS")) {  // a blurred picture is a smaller file; here the rest is padding
+        const int off = abs(atomic_load(&s_lens) - 640);
+        memset(s_fb.buf + size, 0, 30000);
+        size += 30000 - 30 * (off < 1000 ? off : 1000);
+    }
+    s_fb.len = size;
     atomic_fetch_add(&s_out, 1);
     atomic_fetch_add(&s_taken, 1);
     return &s_fb;
@@ -332,7 +404,8 @@ struct sim_jpeg { jpeg_dec_config_t c; int w, h; };
 struct trap { struct jpeg_error_mgr base; jmp_buf jump; };
 static void on_error(j_common_ptr c) { longjmp(((struct trap *)c->err)->jump, 1); }
 static void on_message(j_common_ptr c) { (void)c; }
-static bool decode(const uint8_t *in, int len, int *w, int *h, uint8_t *volatile *rgb)
+// want_w x want_h is the least size the caller needs; libjpeg may shrink the picture on the way for speed.
+static bool decode(const uint8_t *in, int len, int *w, int *h, uint8_t *volatile *rgb, int want_w, int want_h)
 {
     struct jpeg_decompress_struct d;
     struct trap t;
@@ -347,7 +420,11 @@ static bool decode(const uint8_t *in, int len, int *w, int *h, uint8_t *volatile
     *h = d.image_height;
     if (rgb) {
         d.out_color_space = JCS_RGB;
+        while (want_w && d.scale_denom < 8 && (int)(d.image_width / (d.scale_denom * 2)) >= want_w &&
+               (int)(d.image_height / (d.scale_denom * 2)) >= want_h) d.scale_denom *= 2;
         jpeg_start_decompress(&d);
+        *w = d.output_width;
+        *h = d.output_height;
         *rgb = malloc((size_t)*w * *h * 3);
         while (d.output_scanline < d.output_height) {
             JSAMPROW row = *rgb + (size_t)d.output_scanline * *w * 3;
@@ -367,11 +444,12 @@ jpeg_error_t jpeg_dec_open(jpeg_dec_config_t *c, jpeg_dec_handle_t *out)
 }
 jpeg_error_t jpeg_dec_parse_header(jpeg_dec_handle_t d, jpeg_dec_io_t *io, jpeg_dec_header_info_t *info)
 {
-    if (!decode(io->inbuf, io->inbuf_len, &d->w, &d->h, NULL)) return JPEG_ERR_FAIL;
+    if (!decode(io->inbuf, io->inbuf_len, &d->w, &d->h, NULL, 0, 0)) return JPEG_ERR_FAIL;
     info->width = d->w;
     info->height = d->h;
     const int sw = d->c.scale.width, sh = d->c.scale.height;
     if (sw && (sw > d->w || sh > d->h || sw * 8 < d->w || sh * 8 < d->h)) return JPEG_ERR_INVALID_PARAM;
+    if (d->c.rotate && ((sw ? sw : d->w) % 8 || (sh ? sh : d->h) % 8)) return JPEG_ERR_INVALID_PARAM;
     return JPEG_ERR_OK;
 }
 jpeg_error_t jpeg_dec_get_outbuf_len(jpeg_dec_handle_t d, int *len)
@@ -384,24 +462,76 @@ jpeg_error_t jpeg_dec_process(jpeg_dec_handle_t d, jpeg_dec_io_t *io)
     uint8_t *volatile rgb = NULL;
     int w, h;
     if ((uintptr_t)io->outbuf % 16) return JPEG_ERR_INVALID_PARAM;
-    if (!decode(io->inbuf, io->inbuf_len, &w, &h, &rgb)) { free(rgb); return JPEG_ERR_FAIL; }
-    const int ow = d->c.scale.width ? d->c.scale.width : w, oh = d->c.scale.height ? d->c.scale.height : h;
+    const int ow = d->c.scale.width ? d->c.scale.width : d->w, oh = d->c.scale.height ? d->c.scale.height : d->h;
+    if (!decode(io->inbuf, io->inbuf_len, &w, &h, &rgb, ow, oh)) { free(rgb); return JPEG_ERR_FAIL; }
     uint16_t *out = (uint16_t *)io->outbuf;
     for (int y = 0; y < oh; y++)
         for (int x = 0; x < ow; x++) {
             const uint8_t *p = rgb + ((size_t)(y * h / oh) * w + x * w / ow) * 3;
-            out[y * ow + x] = (p[0] >> 3) << 11 | (p[1] >> 2) << 5 | p[2] >> 3;
+            const uint16_t c = (p[0] >> 3) << 11 | (p[1] >> 2) << 5 | p[2] >> 3;
+            switch (d->c.rotate) {  // clockwise, like the real library
+            case JPEG_ROTATE_90D: out[x * oh + (oh - 1 - y)] = c; break;
+            case JPEG_ROTATE_180D: out[(oh - 1 - y) * ow + (ow - 1 - x)] = c; break;
+            case JPEG_ROTATE_270D: out[(ow - 1 - x) * oh + y] = c; break;
+            default: out[y * ow + x] = c;
+            }
         }
     free(rgb);
     return JPEG_ERR_OK;
 }
 jpeg_error_t jpeg_dec_close(jpeg_dec_handle_t d) { free(d); return JPEG_ERR_OK; }
 
-// ---------------------------------------------------------------- Board: screen, touch, button, speaker
+struct sim_jpeg_enc { jpeg_enc_config_t c; };
+jpeg_error_t jpeg_enc_open(jpeg_enc_config_t *c, jpeg_enc_handle_t *out)
+{
+    if (c->src_type != JPEG_PIXEL_FORMAT_RGB565_LE) return JPEG_ERR_INVALID_PARAM;
+    *out = calloc(1, sizeof **out);
+    (*out)->c = *c;
+    return JPEG_ERR_OK;
+}
+jpeg_error_t jpeg_enc_process(jpeg_enc_handle_t e, const uint8_t *in, int in_size, uint8_t *out, int out_size, int *made)
+{
+    const int w = e->c.width, h = e->c.height;
+    if (in_size != w * h * 2 || (uintptr_t)in % 16) return JPEG_ERR_INVALID_PARAM;
+    struct jpeg_compress_struct c;
+    struct jpeg_error_mgr err;
+    unsigned char *mem = NULL;
+    unsigned long size = 0;
+    c.err = jpeg_std_error(&err);
+    jpeg_create_compress(&c);
+    jpeg_mem_dest(&c, &mem, &size);
+    c.image_width = w;
+    c.image_height = h;
+    c.input_components = 3;
+    c.in_color_space = JCS_RGB;
+    jpeg_set_defaults(&c);
+    jpeg_set_quality(&c, e->c.quality, TRUE);
+    jpeg_start_compress(&c, TRUE);
+    uint8_t *row = malloc(w * 3);
+    while (c.next_scanline < c.image_height) {
+        for (int x = 0; x < w; x++) {
+            const uint16_t v = ((const uint16_t *)in)[c.next_scanline * w + x];
+            row[x * 3] = v >> 11 << 3; row[x * 3 + 1] = (v >> 5 & 63) << 2; row[x * 3 + 2] = (v & 31) << 3;
+        }
+        JSAMPROW rows = row;
+        jpeg_write_scanlines(&c, &rows, 1);
+    }
+    free(row);
+    jpeg_finish_compress(&c);
+    jpeg_destroy_compress(&c);
+    const bool fits = (int)size <= out_size;
+    if (fits) memcpy(out, mem, *made = size);
+    free(mem);
+    return fits ? JPEG_ERR_OK : JPEG_ERR_FAIL;
+}
+jpeg_error_t jpeg_enc_close(jpeg_enc_handle_t e) { free(e); return JPEG_ERR_OK; }
+
+// ---------------------------------------------------------------- Board: screen, touch, button, motion, speaker
 
 #define W 320
 #define H 480
-static uint8_t s_screen[W * H * 2];
+static uint8_t s_screen[W * H * 2];         // what LVGL drew
+static uint16_t s_panel[W * H];              // what reached the glass
 static pthread_mutex_t s_lvgl, s_touch_lock = PTHREAD_MUTEX_INITIALIZER;
 static lv_point_t s_point;
 static bool s_down;
@@ -409,7 +539,13 @@ static atomic_uint s_presses;
 static atomic_ullong s_audio_bytes;
 static uint32_t s_rate, s_channels;
 
-static void flush(lv_display_t *d, const lv_area_t *a, uint8_t *p) { (void)a; (void)p; usleep(30000 / SPEED); lv_display_flush_ready(d); }
+static void flush(lv_display_t *d, const lv_area_t *a, uint8_t *p)
+{
+    if (a->x1 || a->y1 || a->x2 != W - 1 || a->y2 != H - 1) { fprintf(stderr, "the panel only takes whole upright frames\n"); abort(); }
+    memcpy(s_panel, p, sizeof s_panel);
+    usleep(30000 / SPEED);
+    lv_display_flush_ready(d);
+}
 static void read_touch(lv_indev_t *i, lv_indev_data_t *d)
 {
     (void)i;
@@ -455,12 +591,55 @@ esp_err_t bsp_sdcard_mount(void) { return ESP_OK; }
 esp_err_t bsp_user_button_init(void) { return ESP_OK; }
 uint32_t bsp_user_button_get_press_count(void) { return atomic_load(&s_presses); }
 void sim_press_button(void) { atomic_fetch_add(&s_presses, 1); }
+static atomic_bool s_button;
+void sim_hold_button(bool down) { if (down) sim_press_button(); atomic_store(&s_button, down); }
+esp_err_t bsp_button_get_pressed(bsp_button_id_t b, bool *pressed) { *pressed = b == BSP_BUTTON_ID_BOOT && atomic_load(&s_button); return ESP_OK; }
+
+static atomic_int s_percent = -1;
+void sim_battery(int percent) { atomic_store(&s_percent, percent); }
+esp_err_t bsp_battery_get_info(bsp_battery_info_t *b)
+{
+    const int p = atomic_load(&s_percent);
+    *b = (bsp_battery_info_t){.connected = p >= 0, .vbus_present = p < 0, .percentage = p};
+    return ESP_OK;
+}
+
+// The chip is soldered on at an odd angle that the app is never told: its -x axis points at the top of the device
+// and its +z axis at the right-hand side.
+static pthread_mutex_t s_pose = PTHREAD_MUTEX_INITIALIZER;
+static float s_up = 1, s_right, s_lean, s_dps;
+void sim_tilt(int turn, float lean)
+{
+    static const float up[4] = {1, 0, -1, 0}, right[4] = {0, -1, 0, 1};
+    const float stand = sqrtf(1 - lean * lean);
+    pthread_mutex_lock(&s_pose);
+    s_up = up[turn] * stand;
+    s_right = right[turn] * stand;
+    s_lean = lean;
+    pthread_mutex_unlock(&s_pose);
+}
+void sim_shake(float dps) { pthread_mutex_lock(&s_pose); s_dps = dps; pthread_mutex_unlock(&s_pose); }
+esp_err_t bsp_imu_init(void) { return getenv("SIM_NO_MOTION") ? ESP_FAIL : ESP_OK; }
+esp_err_t bsp_imu_get_data(bsp_imu_data_t *d)
+{
+    pthread_mutex_lock(&s_pose);
+    *d = (bsp_imu_data_t){.accel_x = -s_up, .accel_y = s_lean, .accel_z = s_right, .gyro_y = s_dps};
+    pthread_mutex_unlock(&s_pose);
+    return ESP_OK;
+}
 void sim_touch(int x, int y, bool down)
 {
     pthread_mutex_lock(&s_touch_lock);
     s_point = (lv_point_t){x, y};
     s_down = down;
     pthread_mutex_unlock(&s_touch_lock);
+}
+uint16_t sim_panel(int x, int y)
+{
+    bsp_display_lock(0);
+    const uint16_t c = s_panel[y * W + x];
+    bsp_display_unlock();
+    return c;
 }
 void sim_screenshot(const char *path)
 {
@@ -469,7 +648,7 @@ void sim_screenshot(const char *path)
     FILE *f = fopen(path, "wb");
     fprintf(f, "P6\n%d %d\n255\n", W, H);
     for (int i = 0; i < W * H; i++) {
-        const uint16_t c = s_screen[i * 2] | s_screen[i * 2 + 1] << 8;
+        const uint16_t c = s_panel[i];
         fputc((c >> 11) * 255 / 31, f); fputc((c >> 5 & 63) * 255 / 63, f); fputc((c & 31) * 255 / 31, f);
     }
     fclose(f);

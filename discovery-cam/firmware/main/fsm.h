@@ -8,6 +8,7 @@ typedef enum {
     SNAP_TO_SHOW_OFFLINE,
     FREEZE_AND_UPLOAD_WIFI,
     TEACHER_3X_PLAYBACK,
+    GROWN_UP_SETUP,
     STATE_COUNT
 } state_t;
 
@@ -24,10 +25,18 @@ typedef enum {
     EV_SAVE_TILE,
     EV_QUEST_HEAR,
     EV_QUEST_TOGGLE,
-    EV_SILENCE,
+    EV_SETUP,         // BOOT held on the Talk page, or the very first start
+    EV_SETUP_FLIP,
+    EV_SETUP_MIRROR,
+    EV_SETUP_UP,
+    EV_SETUP_ROTATE,
+    EV_SETUP_FOCUS,
+    EV_SILENCE,       // keep last of the touches: main.c treats everything up to here as one
     // Background tasks
     EV_FROZEN,        // the camera is holding a frame
     EV_CAMERA_FAILED,
+    EV_FOCUS_DONE,    // value = lens position, or FOCUS_FIXED / FOCUS_UNSTEADY
+    EV_PHOTO_SAVED,   // value = 1, or 0 if the card is missing or full
     EV_BOOK_READY,
     EV_QUEST_READY,
     EV_QUEST_FAILED,

@@ -50,9 +50,11 @@ static void play(FILE *file)
             now = audio_position_ms();
         }
         if (now < 0) break;                  // the sound ended
+        int w, h;
+        ui_clip_size(&w, &h);
         if (now < due + 1000 / FPS &&        // late frames are skipped, so video never falls behind the sound
-            img_jpeg_into(s_stream, length, SCREEN_W, SCREEN_H, s_frame[s_back])) {
-            ui_clip_frame(s_frame[s_back]);
+            img_jpeg_into(s_stream, length, w, h, 0, s_frame[s_back])) {
+            ui_clip_frame(s_frame[s_back], w, h);
             s_back ^= 1;
             shown++;
         }

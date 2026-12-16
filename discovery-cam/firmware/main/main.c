@@ -1,5 +1,6 @@
 // Owns the state machine. One task, one queue: every decision is made here, in order.
 // Slow work (camera, network, sound, video) runs in other tasks that only report back with events.
+#include <stdlib.h>
 #include <string.h>
 #include "app.h"
 #include "assets.h"
@@ -18,16 +19,23 @@
 #include "freertos/task.h"
 #include "fsm.h"
 #include "img.h"
+#include "motion.h"
 #include "net.h"
 #include "nvs_flash.h"
+#include "prefs.h"
+#include "screen.h"
 #include "tiles.h"
 #include "ui.h"
 
 static const char *TAG = "app";
-#define UPLOAD_LIMIT_MS 20000
+#define UPLOAD_LIMIT_MS 25000
 #define QUEST_RETRY_MS 10000
 #define DIM_AFTER_MS 90000
 #define CARD_PATIENCE_MS 1500
+#define SETUP_HOLD_MS 3000        // BOOT held this long on the Talk page opens setup
+#define SETUP_IDLE_MS 120000      // and it closes by itself, so a child is never stuck there
+#define BATTERY_EVERY_MS 30000
+#define BATTERY_LOW 20
 
 #ifdef SIMULATOR
 #define assets_start sim_assets
@@ -51,6 +59,9 @@ static size_t s_clip_size;
 static uint32_t s_clip_reps[3][2];
 static uint32_t s_ring_id, s_chime_tag;
 static int64_t s_ring_until, s_chime_at;
+static bool s_shooting;           // the shutter was pressed and the full-size photo is not here yet
+static bool s_motion_ok, s_card;
+static int s_first_axis;          // setup: which way is up, while waiting for the device to be put on its side
 
 void app_post(event_t type, int value, uint32_t tag)
 {
@@ -106,15 +117,118 @@ static void start_lesson(void)
     s_sample_at = now_ms() + 500;
 }
 
+// ---------------------------------------------------------------- Setup screen
+
+// Three lines of about 28 letters is all that fits.
+static const char SETUP_HELP[] = "Upside down? Tap Flip.\nWords backwards? Tap Mirror.\nThen tap This way up.";
+
+static void show_setup_status(void)
+{
+    char footer[80];
+    bsp_battery_info_t b = {0};
+    const bool known = bsp_battery_get_info(&b) == ESP_OK;
+    if (known && b.connected) snprintf(footer, sizeof footer, "Battery %d%%%s", b.percentage, b.charging ? ", charging" : "");
+    else snprintf(footer, sizeof footer, "No battery");
+    const size_t n = strlen(footer);
+    snprintf(footer + n, sizeof footer - n, "  |  Memory card: %s", s_card ? "yes" : "no");
+    ui_setup_status(g_prefs.rotate && g_prefs.mount.up, s_first_axis != 0, footer);
+}
+
+// Two taps teach the device how the motion chip sits inside it: one upright, one on its side.
+static void learn_direction(void)
+{
+    if (!s_motion_ok) { ui_setup_message("The motion chip does not answer, so the screen cannot turn."); return; }
+    float g[3];
+    motion_gravity(g);
+    const int axis = gravity_axis(g);
+    ESP_LOGI(TAG, "gravity %.2f %.2f %.2f, axis %d", (double)g[0], (double)g[1], (double)g[2], axis);
+    if (!axis) {
+        ui_setup_message("I am leaning too much. Hold me straight up, then tap again.");
+    } else if (!s_first_axis) {
+        s_first_axis = axis;
+        ui_setup_message("Good. Now turn me right, like a steering wheel, onto my side. Tap again.");
+    } else if (abs(axis) == abs(s_first_axis)) {
+        ui_setup_message("Turn me further, until I stand on my side. Then tap again.");
+    } else {
+        // Turned to the right, the left edge is on top, so the right edge points the opposite way.
+        g_prefs.mount = (mount_t){.up = (int8_t)s_first_axis, .right = (int8_t)-axis};
+        g_prefs.rotate = 1;
+        s_first_axis = 0;
+        motion_set_mount(g_prefs.mount);
+        prefs_save();
+        ESP_LOGI(TAG, "direction learned: up %d, right %d", g_prefs.mount.up, g_prefs.mount.right);
+        ui_setup_message("Done. The screen now turns with me.");
+    }
+}
+
+static void setup_event(const app_event_t *e)
+{
+    switch (e->type) {
+    case EV_SETUP_FLIP:  // half a turn is both axes at once
+        g_prefs.flip = !g_prefs.flip;
+        // fall through
+    case EV_SETUP_MIRROR:
+        g_prefs.mirror = !g_prefs.mirror;
+        viewfinder_set_flips(g_prefs.mirror, g_prefs.flip);
+        prefs_save();
+        break;
+    case EV_SETUP_UP:
+        learn_direction();
+        break;
+    case EV_SETUP_ROTATE:
+        if (!g_prefs.mount.up) { ui_setup_message("First stand me up and tap This way up."); break; }
+        g_prefs.rotate = !g_prefs.rotate;
+        prefs_save();
+        break;
+    case EV_SETUP_FOCUS:
+        ui_setup_message("Rest me an arm's length from a book or toy. Looking for a focus motor...");
+        viewfinder_find_focus();
+        break;
+    case EV_FOCUS_DONE:
+        if (e->value == FOCUS_UNSTEADY) {
+            ui_setup_message("Too much movement to tell. Rest me on something and try again.");
+        } else {
+            ui_setup_message(e->value == FOCUS_FIXED ? "No focus motor found. This camera's focus looks fixed."
+                                                     : "Focus motor found, and set to the sharpest spot.");
+            g_prefs.focus = (int16_t)e->value;
+            prefs_save();
+        }
+        break;
+    default:
+        return;
+    }
+    show_setup_status();
+}
+
 // ---------------------------------------------------------------- Entering and leaving states
+
+static void show_photo(void)
+{
+    static uint16_t *shown;
+    photo_t photo;
+    int w, h;
+    ui_photo_size(&w, &h);
+    uint16_t *picture = viewfinder_take_picture();  // normally ready; not if the screen turned or Wi-Fi just dropped
+    if (!picture && viewfinder_frozen(&photo)) picture = img_cover(photo.jpeg, photo.size, w, h, photo.turn);
+    if (!picture) return;
+    ui_snap_photo(picture, w, h);  // the screen has let go of the previous one
+    free(shown);
+    shown = picture;
+}
 
 static void leave(state_t state)
 {
     audio_stop();
-    if (state == CAMERA_VIEWFINDER) viewfinder_pause();
+    s_shooting = false;
+    if (state == CAMERA_VIEWFINDER || state == GROWN_UP_SETUP) viewfinder_pause();
+    if (state == FREEZE_AND_UPLOAD_WIFI) net_abandon_photo();
+    if (state == GROWN_UP_SETUP && !g_prefs.seen) {
+        g_prefs.seen = 1;
+        prefs_save();
+    }
     if (state == SNAP_TO_SHOW_OFFLINE) viewfinder_release();
     if (state == TEACHER_3X_PLAYBACK) clip_stop();
-    // FREEZE_AND_UPLOAD_WIFI: the network task copies the frame and releases it itself.
+    // FREEZE_AND_UPLOAD_WIFI: the network task releases the photo itself, as soon as it stops sending.
 }
 
 static void enter(state_t state, event_t cause)
@@ -135,20 +249,19 @@ static void enter(state_t state, event_t cause)
             else if (cause == EV_TAB_CAMERA) play(q->prompt.wav, q->prompt.size);
         }
         break;
-    case SNAP_TO_SHOW_OFFLINE: {
-        static uint16_t *shown;
-        const uint8_t *jpeg;
-        size_t size;
-        uint16_t *photo = viewfinder_frozen(&jpeg, &size) ? img_cover(jpeg, size, SNAP_W, SNAP_H) : NULL;
-        if (photo) {
-            ui_snap_photo(photo);  // the screen has let go of the previous one
-            free(shown);
-            shown = photo;
-        }
+    case SNAP_TO_SHOW_OFFLINE:
+        show_photo();
         ui_show(state);
         s_sample_at = now_ms() + 100;
         break;
-    }
+    case GROWN_UP_SETUP:
+        s_first_axis = 0;
+        ui_turn(0);
+        ui_setup_message(s_camera_ok ? SETUP_HELP : "The camera does not answer.");
+        show_setup_status();
+        ui_show(state);
+        viewfinder_live();
+        break;
     case FREEZE_AND_UPLOAD_WIFI:
         ui_show(state);
         s_upload_tag = s_next_tag++;
@@ -173,8 +286,8 @@ static void enter(state_t state, event_t cause)
 // Bring-up aid: bytes of stack each task has never touched. Trim or grow the sizes from real numbers.
 static void log_stacks(void)
 {
-    static const char *const names[] = {"main", "audio", "view", "net", "tiles", "clip", "lvgl", "cam_task"};
-    char line[144] = "";
+    static const char *const names[] = {"main", "audio", "view", "net", "tiles", "clip", "motion", "lvgl", "cam_task"};
+    char line[160] = "";
     for (size_t i = 0, n = 0; i < sizeof names / sizeof names[0]; i++) {
         const TaskHandle_t task = xTaskGetHandle(names[i]);
         if (task && n < sizeof line) n += snprintf(line + n, sizeof line - n, " %s %u", names[i], (unsigned)uxTaskGetStackHighWaterMark(task));
@@ -268,9 +381,12 @@ static void handle(const app_event_t *e)
         return;
     }
 
+    if (s_state == GROWN_UP_SETUP) setup_event(e);
+
     const quest_t *q = net_quest();
-    const uint8_t *wav, *jpeg;
+    const uint8_t *wav;
     size_t size;
+    photo_t photo;
     switch (e->type) {
     case EV_TILE:
         if (s_state == AAC_PICTURE_BOOK) {
@@ -281,7 +397,13 @@ static void handle(const app_event_t *e)
         }
         break;
     case EV_SHUTTER:
-        if (s_state == CAMERA_VIEWFINDER) { audio_stop(); viewfinder_freeze(); }
+        if (s_state == CAMERA_VIEWFINDER && !s_shooting) {
+            int w = 0, h = 0;
+            if (!quest_live()) ui_photo_size(&w, &h);  // it will be shown big, so have that ready too
+            audio_stop();
+            s_shooting = viewfinder_freeze(w, h, ui_turned());
+            if (s_shooting) ui_hold_still();
+        }
         break;
     case EV_FROZEN:  // the child left before the frame arrived
         viewfinder_release();
@@ -290,11 +412,11 @@ static void handle(const app_event_t *e)
         if (s_state == SNAP_TO_SHOW_OFFLINE && asset_sound("i_want_this", &wav, &size)) play(wav, size);
         break;
     case EV_SAVE_TILE:
-        if (s_state == SNAP_TO_SHOW_OFFLINE && viewfinder_frozen(&jpeg, &size)) {
-            const bool saved = tiles_add_photo(jpeg, size);
-            ui_snap_saved(saved);
-            if (saved) tiles_reload();
-        }
+        if (s_state == SNAP_TO_SHOW_OFFLINE && viewfinder_frozen(&photo))
+            ui_snap_saved(tiles_save_photo(photo.jpeg, photo.size, photo.turn) ? SAVE_STARTED : SAVE_FAILED);
+        break;
+    case EV_PHOTO_SAVED:
+        if (s_state == SNAP_TO_SHOW_OFFLINE) ui_snap_saved(e->value ? SAVE_DONE : SAVE_FAILED);
         break;
     case EV_QUEST_HEAR:
         if (s_state == CAMERA_VIEWFINDER && quest_live()) play(q->prompt.wav, q->prompt.size);
@@ -331,6 +453,7 @@ static void handle(const app_event_t *e)
         tiles_show();
         break;
     case EV_CAMERA_FAILED:
+        s_shooting = false;
         s_camera_ok = false;
         ui_notice("Camera is resting.\nTap Talk.");
         break;
@@ -339,9 +462,45 @@ static void handle(const app_event_t *e)
     }
 }
 
+// Turn the screen with the device, except where that would get in the way: during setup, while a photo is being
+// taken or checked, or with turning switched off.
+static void follow_gravity(void)
+{
+    if (s_shooting || s_state == FREEZE_AND_UPLOAD_WIFI) return;
+    const int turn = g_prefs.rotate && s_state != GROWN_UP_SETUP ? motion_turn() : 0;
+    if (turn == ui_turned()) return;
+    ui_turn(turn);
+    if (s_state == SNAP_TO_SHOW_OFFLINE) show_photo();
+}
+
+static void setup_tick(void)
+{
+    static int64_t held_since;
+    bool down = false;
+    const bool held = s_state == AAC_PICTURE_BOOK && bsp_button_get_pressed(BSP_BUTTON_ID_BOOT, &down) == ESP_OK && down;
+    if (!held) held_since = 0;
+    else if (!held_since) held_since = now_ms();
+    else if (now_ms() - held_since >= SETUP_HOLD_MS) { held_since = 0; handle(&(app_event_t){.type = EV_SETUP}); }
+
+    if (s_state == GROWN_UP_SETUP && ui_idle_ms() > SETUP_IDLE_MS) handle(&(app_event_t){.type = EV_TAB_TALK});
+}
+
+static void battery_tick(void)
+{
+    static int64_t next;
+    if (now_ms() < next) return;
+    next = now_ms() + BATTERY_EVERY_MS;
+    bsp_battery_info_t b;
+    if (bsp_battery_get_info(&b) != ESP_OK) return;
+    ui_low_battery(b.connected && !b.vbus_present && b.percentage <= BATTERY_LOW ? b.percentage : -1);
+}
+
 // Things that are checked rather than announced.
 static void tick(void)
 {
+    follow_gravity();
+    setup_tick();
+    battery_tick();
     if (s_silent) {
         s_silent = false;
         handle(&(app_event_t){.type = EV_AUDIO_DONE, .tag = s_audio_tag});
@@ -386,7 +545,8 @@ static void tick(void)
     static int64_t next_check;
     if (now_ms() >= next_check) {
         next_check = now_ms() + (dimmed ? 100 : 2000);  // quick to wake, lazy to dim
-        const bool quiet = ui_idle_ms() > DIM_AFTER_MS && s_state != TEACHER_3X_PLAYBACK;
+        // Neither touched nor moved: picking it up is enough to wake the screen.
+        const bool quiet = ui_idle_ms() > DIM_AFTER_MS && motion_still_ms() > DIM_AFTER_MS && s_state != TEACHER_3X_PLAYBACK;
         if (quiet != dimmed) {
             dimmed = quiet;
             bsp_display_brightness_set(dimmed ? 10 : CONFIG_BSP_LCD_BRIGHTNESS);
@@ -402,14 +562,16 @@ void app_main(void)
     s_events = xQueueCreate(16, sizeof(app_event_t));
     const esp_err_t nvs = nvs_flash_init();
     if (nvs != ESP_OK) ESP_LOGW(TAG, "settings: %s", esp_err_to_name(nvs));
+    prefs_load();
 
     // Talking comes first: screen, picture book and speaker, before the camera or Wi-Fi.
-    if (!bsp_display_start() || !assets_init(assets_start, assets_end - assets_start)) {
+    if (!bsp_display_start() || !screen_start() || !assets_init(assets_start, assets_end - assets_start)) {
         ESP_LOGE(TAG, "display or built-in pictures failed");
         return;
     }
     if (!audio_start()) ESP_LOGE(TAG, "no speaker");
-    if (bsp_sdcard_mount() != ESP_OK) ESP_LOGW(TAG, "no microSD card; using the built-in picture book");
+    s_card = bsp_sdcard_mount() == ESP_OK;
+    if (!s_card) ESP_LOGW(TAG, "no microSD card; using the built-in picture book");
     bsp_user_button_init();
     ui_init(post_touch, audio_position_ms);
     if (!tiles_start()) ESP_LOGE(TAG, "no tile loader");
@@ -418,8 +580,11 @@ void app_main(void)
     bsp_display_show();
     ESP_LOGI(TAG, "ready to talk at %d ms", (int)now_ms());
 
-    s_camera_ok = viewfinder_start();
+    motion_set_mount(g_prefs.mount);
+    s_motion_ok = motion_start();
+    s_camera_ok = viewfinder_start(g_prefs.mirror, g_prefs.flip, g_prefs.focus);
     net_start();
+    if (!g_prefs.seen) handle(&(app_event_t){.type = EV_SETUP});  // once, for whoever just flashed it
 
     for (app_event_t e;;) {
         if (xQueueReceive(s_events, &e, pdMS_TO_TICKS(50)) == pdTRUE) handle(&e);

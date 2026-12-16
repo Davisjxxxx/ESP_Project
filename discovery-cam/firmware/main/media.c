@@ -94,6 +94,20 @@ bool png_size(const uint8_t *d, size_t len, uint32_t *w, uint32_t *h)
     return *w && *h;
 }
 
+void jpeg_turn_tag(int turn, uint8_t out[TURN_TAG_BYTES])
+{
+    static const uint8_t tag[TURN_TAG_BYTES] = {
+        0xFF, 0xD8,                          // start of JPEG
+        0xFF, 0xE1, 0, 34,                   // APP1, 34 bytes
+        'E', 'x', 'i', 'f', 0, 0, 'I', 'I', 42, 0, 8, 0, 0, 0,
+        1, 0,                                // one entry: Orientation, one 16-bit number
+        0x12, 0x01, 3, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+        0, 0, 0, 0};
+    static const uint8_t orientation[4] = {1, 6, 3, 8};
+    memcpy(out, tag, sizeof tag);
+    out[30] = orientation[turn & 3];
+}
+
 size_t mjpeg_frame(const uint8_t *d, size_t len, size_t *resume)
 {
     // Inside JPEG image data 0xFF is always followed by 0x00, so FF D9 can only be the real end.

@@ -5,6 +5,7 @@
 #include <string.h>
 #include "fsm.h"
 #include "media.h"
+#include "turn.h"
 
 static void test_fsm(void)
 {
@@ -31,6 +32,11 @@ static void test_fsm(void)
     assert(s == SNAP_TO_SHOW_OFFLINE);
     assert(fsm_next(s, EV_WANT, false) == SNAP_TO_SHOW_OFFLINE);
     assert(fsm_next(s, EV_BACK, false) == CAMERA_VIEWFINDER);
+
+    // Setup opens from the Talk page only, and nothing a background task says can close or open it.
+    for (int i = 0; i < STATE_COUNT; i++)
+        assert((fsm_next(i, EV_SETUP, true) == GROWN_UP_SETUP) == (i == AAC_PICTURE_BOOK || i == GROWN_UP_SETUP));
+    for (int e = EV_FROZEN; e < EVENT_COUNT; e++) assert(fsm_next(GROWN_UP_SETUP, e, true) == GROWN_UP_SETUP);
 
     // Late results from background tasks never yank the child out of the picture book.
     for (int e = EV_FROZEN; e < EVENT_COUNT; e++)
@@ -112,8 +118,52 @@ static void test_labels(void)
     label_from_filename("", out, sizeof out);               assert(!strcmp(out, ""));
 }
 
+static void test_turn(void)
+{
+    // Gravity on a chip whose -x axis points at the top of the device and +z at its right side.
+    const mount_t odd = {.up = -1, .right = 3}, unset = {0};
+    const float upright[] = {-1, 0, 0}, left_up[] = {0, 0, -1}, upside[] = {1, 0, 0}, right_up[] = {0, 0, 1};
+    assert(gravity_turn(odd, upright) == 0 && gravity_turn(odd, left_up) == 1);
+    assert(gravity_turn(odd, upside) == 2 && gravity_turn(odd, right_up) == 3);
+    assert(gravity_turn(unset, upright) == -1);                     // never guesses
+    assert(gravity_turn(odd, (float[]){0, 1, 0}) == -1);            // flat on a table
+    assert(gravity_turn(odd, (float[]){-0.1f, 0.99f, 0}) == -1);    // nearly flat
+    assert(gravity_turn(odd, (float[]){-0.5f, 0.86f, 0}) == 0);     // leaning back 60 degrees, as in a lap
+    assert(gravity_turn(odd, (float[]){-0.7f, 0, -0.7f}) == -1);    // on a corner
+    // What the setup screen does with two readings must give back the same answer.
+    assert(gravity_axis(upright) == -1 && -gravity_axis(left_up) == 3);
+    assert(gravity_axis((float[]){-0.7f, 0.7f, 0}) == 0);           // too slanted to say
+    assert(gravity_axis((float[]){0.1f, 0.1f, 0.1f}) == 0);         // in the air
+
+    turner_t t = {0};
+    assert(turner_update(&t, 1, 1000) == 0);                        // a quick tip does nothing
+    assert(turner_update(&t, 1, 1000 + TURN_SETTLE_MS - 1) == 0);
+    assert(turner_update(&t, 0, 1400) == 0);
+    assert(turner_update(&t, 1, 1500) == 0);                        // and the clock starts again
+    assert(turner_update(&t, 1, 1500 + TURN_SETTLE_MS) == 1);
+    for (int ms = 3000; ms < 9000; ms += 25) assert(turner_update(&t, -1, ms) == 1);  // laid flat: stays put
+    assert(turner_update(&t, 3, 9000) == 1 && turner_update(&t, 2, 9300) == 1 && turner_update(&t, 2, 9700) == 1);
+    assert(turner_update(&t, 2, 9300 + TURN_SETTLE_MS) == 2);
+}
+
+static void test_turn_tag(void)
+{
+    // SOI, then APP1 with a one-entry TIFF directory: Orientation = 1, 6, 3 or 8.
+    static const int want[4] = {1, 6, 3, 8};
+    uint8_t tag[TURN_TAG_BYTES + 20];
+    const uint8_t rest[] = {0xFF, 0xC0, 0, 17, 8, 7, 0x80, 10, 0, 3, 1, 0, 0, 0};  // 2560x1920
+    for (int turn = 0; turn < 4; turn++) {
+        jpeg_turn_tag(turn, tag);
+        assert(tag[0] == 0xFF && tag[1] == 0xD8 && tag[4] * 256 + tag[5] == TURN_TAG_BYTES - 4 && tag[30] == want[turn]);
+        memcpy(tag + TURN_TAG_BYTES, rest, sizeof rest);
+        int w, h;
+        assert(jpeg_size(tag, TURN_TAG_BYTES + sizeof rest, &w, &h) && w == 2560 && h == 1920);
+    }
+}
+
 int main(void)
 {
+    test_turn(); test_turn_tag();
     test_fsm(); test_wav(); test_cues(); test_images(); test_mjpeg(); test_labels();
     puts("core tests passed");
 }

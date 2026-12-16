@@ -5,6 +5,7 @@
 #include <string.h>
 #include "esp_heap_caps.h"
 #include "esp_jpeg_dec.h"
+#include "esp_jpeg_enc.h"
 #include "esp_log.h"
 #include "lvgl.h"
 #include "media.h"
@@ -18,13 +19,16 @@ uint16_t *img_alloc(int w, int h)
     return heap_caps_aligned_calloc(16, 1, (size_t)w * h * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
 
-bool img_jpeg_into(const uint8_t *jpeg, size_t size, int w, int h, uint16_t *out)
+// The decoder scales first and turns last, so it needs the size before turning.
+bool img_jpeg_into(const uint8_t *jpeg, size_t size, int w, int h, int turn, uint16_t *out)
 {
+    const int scaled_w = turn & 1 ? h : w, scaled_h = turn & 1 ? w : h;
     int jw, jh;
     if (!jpeg_size(jpeg, size, &jw, &jh)) return false;
     jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
     config.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
-    if (jw != w || jh != h) config.scale = (jpeg_resolution_t){.width = w, .height = h};
+    config.rotate = (jpeg_rotate_t)turn;  // JPEG_ROTATE_0D to 270D are 0 to 3, clockwise
+    if (jw != scaled_w || jh != scaled_h) config.scale = (jpeg_resolution_t){.width = scaled_w, .height = scaled_h};
     jpeg_dec_handle_t decoder = NULL;
     if (jpeg_dec_open(&config, &decoder) != JPEG_ERR_OK) return false;
     jpeg_dec_io_t io = {.inbuf = (uint8_t *)jpeg, .inbuf_len = (int)size, .outbuf = (uint8_t *)out};
@@ -38,7 +42,7 @@ bool img_jpeg_into(const uint8_t *jpeg, size_t size, int w, int h, uint16_t *out
     return err == JPEG_ERR_OK;
 }
 
-static uint16_t *cover_jpeg(const uint8_t *file, size_t size, int w, int h)
+static uint16_t *cover_jpeg(const uint8_t *file, size_t size, int w, int h, int turn)
 {
     int jw, jh;
     if (!jpeg_size(file, size, &jw, &jh)) {
@@ -46,13 +50,15 @@ static uint16_t *cover_jpeg(const uint8_t *file, size_t size, int w, int h)
         return NULL;
     }
     // Scale so the picture just covers w x h. The decoder wants multiples of 8 and at most 8x shrink.
-    const float k = (float)w / jw > (float)h / jh ? (float)w / jw : (float)h / jh;
+    const int need_w = turn & 1 ? h : w, need_h = turn & 1 ? w : h;
+    const float k = (float)need_w / jw > (float)need_h / jh ? (float)need_w / jw : (float)need_h / jh;
     int sw = ((int)(jw * k + 7.99f)) & ~7, sh = ((int)(jh * k + 7.99f)) & ~7;
     if (sw < (jw + 7) / 8) sw = ((jw + 7) / 8 + 7) & ~7;
     if (sh < (jh + 7) / 8) sh = ((jh + 7) / 8 + 7) & ~7;
     if (sw > jw || sh > jh || (size_t)sw * sh > MAX_PNG_PIXELS) return NULL;  // tiny or enormous picture
+    if (turn & 1) { const int t = sw; sw = sh; sh = t; }
     uint16_t *px = img_alloc(sw, sh);
-    if (!px || !img_jpeg_into(file, size, sw, sh, px)) { free(px); return NULL; }
+    if (!px || !img_jpeg_into(file, size, sw, sh, turn, px)) { free(px); return NULL; }
     const int left = (sw - w) / 2, top = (sh - h) / 2;
     for (int y = 0; y < h; y++) memmove(px + y * w, px + (top + y) * sw + left, w * 2);
     return px;
@@ -90,10 +96,33 @@ static uint16_t *cover_png(const uint8_t *file, size_t size, int w, int h)
     return px;
 }
 
-uint16_t *img_cover(const uint8_t *file, size_t size, int w, int h)
+uint16_t *img_cover(const uint8_t *file, size_t size, int w, int h, int turn)
 {
     if (size < 4) return NULL;
-    return file[0] == 0xFF ? cover_jpeg(file, size, w, h) : cover_png(file, size, w, h);
+    return file[0] == 0xFF ? cover_jpeg(file, size, w, h, turn) : cover_png(file, size, w, h);
+}
+
+uint8_t *img_to_jpeg(const uint16_t *pixels, int w, int h, size_t *size)
+{
+    const int raw = w * h * 2;  // no JPEG at this quality comes near the size of the pixels
+    uint8_t *out = heap_caps_malloc(raw, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!out) return NULL;
+    jpeg_enc_config_t config = DEFAULT_JPEG_ENC_CONFIG();
+    config.width = w;
+    config.height = h;
+    config.src_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+    config.subsampling = JPEG_SUBSAMPLE_420;
+    config.quality = 90;
+    jpeg_enc_handle_t encoder = NULL;
+    int made = 0;
+    jpeg_error_t err = jpeg_enc_open(&config, &encoder);
+    if (err == JPEG_ERR_OK) {
+        err = jpeg_enc_process(encoder, (const uint8_t *)pixels, raw, out, raw, &made);
+        jpeg_enc_close(encoder);
+    }
+    if (err != JPEG_ERR_OK || made <= 0) { free(out); return NULL; }
+    *size = made;
+    return out;
 }
 
 uint8_t *file_load(const char *path, size_t max, size_t *size)

@@ -34,9 +34,10 @@ CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
 
-# VGA JPEG frames: the automatic 61 KB buffer is too small for a busy, detailed scene
+# One buffer serves the small preview and the full 2560x1920 photo. A photo is typically 0.5 to 1 MB; if a very
+# detailed one overflows, the firmware compresses harder and tries again.
 CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE_CUSTOM=y
-CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE=131072
+CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE=1310720
 CONFIG_CAMERA_TASK_STACK_SIZE=4096
 
 # Long filenames, so tiles can be called "1_I want this.png"

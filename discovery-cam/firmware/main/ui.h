@@ -7,12 +7,11 @@
 #include "lvgl.h"
 #include "media.h"
 
-#define VIEW_W 320
-#define VIEW_H 240
-#define SNAP_W 320
-#define SNAP_H 368
+// Sizes with the device upright. ui_turn() swaps and rearranges everything for the other ways of holding it.
 #define SCREEN_W 320
 #define SCREEN_H 480
+#define VIEW_W 320
+#define VIEW_H 240
 #define TILES_PER_PAGE 6
 #define MAX_PAGES 5
 
@@ -39,13 +38,25 @@ void ui_init(void (*post)(event_t event, int value), int (*audio_ms)(void));
 void ui_set_book(const book_t *book);
 void ui_show(state_t state);
 void ui_locator(bool ringing);
+// Quarter turns as in turn.h. Safe at any time; a photo on screen must be drawn again at its new ui_photo_size().
+void ui_turn(int turn);
+int ui_turned(void);
 // word == NULL shows plain camera mode. can_play shows the "Play" button.
 void ui_set_quest(const char *word, const char *quest_id, bool can_play);
-void ui_view_frame(const uint16_t *pixels);   // VIEW_W x VIEW_H, must stay valid until the next call returns
-void ui_snap_photo(const uint16_t *pixels);   // SNAP_W x SNAP_H
-void ui_snap_saved(bool ok);
+// The picture must stay valid until the next call returns. `turn` is the one it was drawn for: if the screen has
+// turned since, the picture is quietly skipped.
+void ui_view_frame(const uint16_t *pixels, int turn);
+void ui_hold_still(void);                     // the shutter was pressed; the full-size photo takes a moment
+void ui_photo_size(int *w, int *h);
+void ui_snap_photo(const uint16_t *pixels, int w, int h);
+typedef enum { SAVE_STARTED, SAVE_DONE, SAVE_FAILED } save_state_t;
+void ui_snap_saved(save_state_t state);
 void ui_teacher_start(const lesson_view_t *lesson, bool clip);  // lesson must stay valid until ui_show(other)
-void ui_clip_frame(const uint16_t *pixels);   // SCREEN_W x SCREEN_H
+void ui_clip_size(int *w, int *h);            // multiples of 8
+void ui_clip_frame(const uint16_t *pixels, int w, int h);
 void ui_teacher_done(void);
 uint32_t ui_idle_ms(void);                    // since the last touch
 void ui_notice(const char *text);             // camera trouble, shown in the viewfinder area
+void ui_low_battery(int percent);             // -1 hides it
+void ui_setup_message(const char *text);
+void ui_setup_status(bool rotates, bool waiting_for_side, const char *footer);

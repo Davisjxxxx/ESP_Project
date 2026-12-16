@@ -11,6 +11,7 @@ mkdir -p "$BUILD"
 [ -d "$BUILD/cjson" ] || git clone -q --depth 1 -b v1.7.19 https://github.com/DaveGamble/cJSON.git "$BUILD/cjson"
 
 (cd backend && "$PYTHON" -m pytest -q)
+"$PYTHON" firmware/host_test/sim/make_photos.py "$PHOTO" "$BUILD"
 "$PYTHON" -c "import sys; from PIL import Image; open(sys.argv[2],'wb').write(Image.open(sys.argv[1]).convert('RGB').resize((640,480)).tobytes())" "$PHOTO" "$BUILD/photo.rgb"
 for kind in address,undefined thread; do
     out=$BUILD/${kind%%,*}
@@ -19,9 +20,9 @@ for kind in address,undefined thread; do
     if [ $kind != thread ]; then
         mkdir -p "$out/screens" && "$out/test_core" && "$out/ui_shots" firmware/main/assets.bin "$BUILD/photo.rgb" "$out/screens" 2>/dev/null
         cmake -E rm -rf "$out/card" && "$PYTHON" firmware/host_test/sim/make_test_card.py "$out/card"
-        "$out/test_card" firmware/main/assets.bin 2>/dev/null
+        "$out/test_card" firmware/main/assets.bin "$BUILD/full.jpg" 2>/dev/null
     fi
-    for fault in "" SIM_NO_SPEAKER=1 SIM_SLOW_CAMERA=1; do
+    for fault in "" SIM_NO_SPEAKER=1 SIM_SLOW_CAMERA=1 SIM_BUSY_SCENE=1 SIM_NO_MOTION=1; do
         echo "-- whole device, $kind ${fault:-(no faults)}"
         env $fault firmware/host_test/sim/run.sh "$out" "$PHOTO" 60
         ! grep -q "WARNING: ThreadSanitizer" "$out/sim_work/device.log" || { echo "race conditions found, see $out/sim_work/device.log"; exit 1; }

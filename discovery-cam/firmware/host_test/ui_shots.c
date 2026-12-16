@@ -10,7 +10,7 @@ static uint8_t s_fb[SCREEN_W * SCREEN_H * 2];
 static uint32_t s_tick;
 static int s_audio = -1, s_last_event = -1, s_last_value;
 static lv_point_t s_touch;
-static bool s_down;
+static bool s_down, wide;
 
 static uint32_t tick(void) { return s_tick; }
 static void flush(lv_display_t *d, const lv_area_t *a, uint8_t *p) { (void)a; (void)p; lv_display_flush_ready(d); }
@@ -31,7 +31,7 @@ static void shot(const char *dir, const char *name)
     char path[256];
     snprintf(path, sizeof path, "%s/%s.ppm", dir, name);
     FILE *f = fopen(path, "wb");
-    fprintf(f, "P6\n%d %d\n255\n", SCREEN_W, SCREEN_H);
+    fprintf(f, "P6\n%d %d\n255\n", wide ? SCREEN_H : SCREEN_W, wide ? SCREEN_W : SCREEN_H);
     for (int i = 0; i < SCREEN_W * SCREEN_H; i++) {
         const uint16_t c = s_fb[i * 2] | s_fb[i * 2 + 1] << 8;
         fputc((c >> 11) * 255 / 31, f); fputc((c >> 5 & 63) * 255 / 63, f); fputc((c & 31) * 255 / 31, f);
@@ -42,7 +42,7 @@ static void shot(const char *dir, const char *name)
 static void tap(int x, int y, int event, int value)
 {
     s_last_event = -1;
-    s_touch = (lv_point_t){x, y};
+    s_touch = wide ? (lv_point_t){y, SCREEN_H - 1 - x} : (lv_point_t){x, y};
     s_down = true; run(80);
     s_down = false; run(80);
     if (s_last_event != event || s_last_value != value) {
@@ -75,7 +75,9 @@ static uint8_t *load(const char *path, size_t *size)
 
 static uint16_t *crop(const uint8_t *rgb, int sw, int sh, int w, int h)  // cover-fit a 640x480 RGB photo
 {
-    uint16_t *out = malloc(w * h * 2);
+    static uint16_t *kept[16];  // still on a screen somewhere until the end
+    static int n;
+    uint16_t *out = kept[n++] = malloc(w * h * 2);
     const double k = (double)sw / w < (double)sh / h ? (double)sw / w : (double)sh / h;
     for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
         const uint8_t *p = rgb + ((int)((sh - h * k) / 2 + y * k) * sw + (int)((sw - w * k) / 2 + x * k)) * 3;
@@ -89,7 +91,9 @@ int main(int argc, char **argv)
     assert(argc == 4);
     const char *dir = argv[3];
     size_t size;
-    const uint8_t *blob = load(argv[1], &size), *photo = load(argv[2], &(size_t){0});
+    static const uint8_t *blob, *photo;
+    blob = load(argv[1], &size);
+    photo = load(argv[2], &(size_t){0});
     lv_init();
     lv_tick_set_cb(tick);
     lv_display_t *d = lv_display_create(SCREEN_W, SCREEN_H);
@@ -131,9 +135,9 @@ int main(int argc, char **argv)
     s_last_event = -1; s_touch = (lv_point_t){80, 120}; s_down = true; run(900); s_down = false; run(80);
     assert(s_last_event == EV_TILE);
 
-    uint16_t *view = crop(photo, 640, 480, VIEW_W, VIEW_H), *snap = crop(photo, 640, 480, SNAP_W, SNAP_H);
+    uint16_t *view = crop(photo, 640, 480, VIEW_W, VIEW_H), *snap = crop(photo, 640, 480, 320, 368);
     ui_show(CAMERA_VIEWFINDER);
-    ui_view_frame(view);
+    ui_view_frame(view, 0);
     shot(dir, "3_camera_offline");
     tap(160, 440, EV_SHUTTER, 0);
     ui_set_quest("banana", "banana", true);
@@ -145,7 +149,7 @@ int main(int argc, char **argv)
     tap(80, 25, EV_TAB_TALK, 0);
 
     ui_show(SNAP_TO_SHOW_OFFLINE);
-    ui_snap_photo(snap);
+    ui_snap_photo(snap, 320, 368);
     shot(dir, "6_snap_to_show");
     tap(210, 430, EV_WANT, 0);
     tap(50, 430, EV_BACK, 0);
@@ -173,8 +177,54 @@ int main(int argc, char **argv)
     tap(80, 440, EV_REPLAY, 0);
     tap(240, 440, EV_NEXT, 0);
     ui_teacher_start(&l, true);
-    ui_clip_frame(crop(photo, 640, 480, SCREEN_W, SCREEN_H));
+    ui_clip_frame(crop(photo, 640, 480, SCREEN_W, SCREEN_H), SCREEN_W, SCREEN_H);
     s_audio = 2500;
     shot(dir, "11_clip");
+
+    ui_show(GROWN_UP_SETUP);
+    ui_view_frame(view, 0);
+    ui_setup_message("Good. Now turn me right, like a steering wheel, onto my side. Tap again.");
+    ui_setup_status(false, true, "Battery 100%, charging  |  Memory card: yes");
+    shot(dir, "12_setup");
+    tap(80, 340, EV_SETUP_FLIP, 0);
+    tap(240, 340, EV_SETUP_MIRROR, 0);
+    tap(80, 390, EV_SETUP_UP, 0);
+    tap(240, 390, EV_SETUP_ROTATE, 0);
+    tap(80, 440, EV_SETUP_FOCUS, 0);
+    tap(240, 440, EV_TAB_TALK, 0);
+
+    // On its side. LVGL is given the touch point as the panel reports it, so give it that.
+    ui_show(AAC_PICTURE_BOOK);
+    ui_turn(1);
+    wide = true;
+    shot(dir, "13_side_talk");
+    tap(80, 110, EV_TILE, 6);        // page 2 is still open
+    tap(400, 250, EV_TILE, 11);
+    tap(170, 25, EV_TAB_CAMERA, 0);
+    ui_show(CAMERA_VIEWFINDER);
+    ui_set_quest("banana", "banana", true);
+    ui_view_frame(view, 0);          // late frame for the old side: ignored
+    ui_view_frame(crop(photo, 640, 480, 240, 320), 1);
+    shot(dir, "17_side_camera");
+    tap(120, 256, EV_SHUTTER, 0);
+    tap(204, 80, EV_QUEST_TOGGLE, 0);
+    ui_show(SNAP_TO_SHOW_OFFLINE);
+    ui_snap_photo(crop(photo, 640, 480, 240, 320), 240, 320);
+    shot(dir, "18_side_snap");
+    tap(360, 100, EV_WANT, 0);
+    tap(360, 260, EV_BACK, 0);
+    ui_show(TEACHER_3X_PLAYBACK);
+    ui_teacher_start(&l, true);
+    ui_clip_frame(crop(photo, 640, 480, 208, 312), 208, 312);
+    ui_clip_frame(crop(photo, 640, 480, SCREEN_W, SCREEN_H), SCREEN_W, SCREEN_H);  // late frame for the old side: ignored
+    s_audio = 2500;
+    shot(dir, "14_side_clip");
+    static const char *const longest[] = {"tooth-brush", "re-frig-er-a-tor"};
+    for (int i = 0; i < 2; i++) {
+        l.syllables = longest[i];
+        ui_teacher_start(&l, false);
+        s_audio = 300;
+        shot(dir, i ? "16_side_long_word" : "15_side_teacher");
+    }
     puts("ui tests passed");
 }

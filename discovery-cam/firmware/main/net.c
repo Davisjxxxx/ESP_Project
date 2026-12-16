@@ -22,10 +22,10 @@
 static const char *TAG = "net";
 #define QUEST_ARENA_BYTES (1536 * 1024)  // one block, reused for every quest: no fragmentation, no leaks
 #define JSON_BYTES (16 * 1024)
+#define SEND_BYTES (16 * 1024)           // so the deadline is checked often during a big upload
 #define STALL_MS 5000                    // give up on a connection that has gone quiet
-#define VALIDATE_TOTAL_MS 15000          // whole upload and answer; the server itself gives up at 12 s
+#define VALIDATE_TOTAL_MS 20000          // whole upload (about 1 MB) and answer; the server itself gives up at 12 s
 #define DOWNLOAD_TOTAL_MS 30000          // one file on slow Wi-Fi
-#define MAX_JPEG_BYTES CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE
 
 typedef struct {
     enum { JOB_QUEST, JOB_VALIDATE } type;
@@ -35,14 +35,13 @@ typedef struct {
 
 static char s_server[96], s_key[72];
 static QueueHandle_t s_jobs;
-static atomic_bool s_connected;
+static atomic_bool s_connected, s_abandoned;
 static atomic_uint s_locator_reply;
 static esp_timer_handle_t s_retry_timer;
 static int s_retry_s = 5;
 static uint8_t *s_arena;
 static size_t s_used;
 static char *s_json;
-static uint8_t *s_upload;  // copy of the photo being checked, so the camera is free again at once
 static quest_t s_quest;
 
 // ---------------------------------------------------------------- HTTP
@@ -56,33 +55,52 @@ static bool time_left(esp_http_client_handle_t http, int64_t deadline_us, int ca
     return true;
 }
 
+static bool send_photo(esp_http_client_handle_t http, const uint8_t *data, size_t size, int64_t deadline)
+{
+    size_t sent = 0;
+    while (sent < size && !atomic_load(&s_abandoned) && time_left(http, deadline, STALL_MS)) {
+        const size_t left = size - sent;
+        const int n = esp_http_client_write(http, (const char *)data + sent, left < SEND_BYTES ? left : SEND_BYTES);
+        if (n <= 0) break;
+        sent += n;
+    }
+    return sent == size;
+}
+
 // Returns the body length, or -1 on any failure including a body that does not fit in `cap`.
+// `photo` may be NULL. It is released the moment its last byte is sent, or as soon as sending fails.
 // esp_http_client's own timeout is per read or write, so a trickling connection could outlive it many
 // times over. total_ms is a real limit on the whole exchange.
-static int request(const char *path, const uint8_t *body, size_t body_size, void *out, size_t cap, int total_ms)
+static int request(const char *path, const photo_t *photo, void *out, size_t cap, int total_ms)
 {
     char url[256];
-    if (snprintf(url, sizeof url, "%s%s", s_server, path) >= (int)sizeof url) return -1;
+    const bool fits = snprintf(url, sizeof url, "%s%s", s_server, path) < (int)sizeof url;
     const int64_t deadline = esp_timer_get_time() + total_ms * 1000LL;
     const esp_http_client_config_t config = {.url = url, .timeout_ms = total_ms < STALL_MS ? total_ms : STALL_MS,
                                              .buffer_size = 2048};
-    esp_http_client_handle_t http = esp_http_client_init(&config);
-    if (!http) return -1;
+    esp_http_client_handle_t http = fits ? esp_http_client_init(&config) : NULL;
+    if (!http) {
+        if (photo) viewfinder_release();
+        return -1;
+    }
     esp_http_client_set_header(http, "X-Device-Key", s_key);
-    if (body) {
+    if (photo) {
         esp_http_client_set_method(http, HTTP_METHOD_POST);
         esp_http_client_set_header(http, "Content-Type", "image/jpeg");
     }
     int total = -1;
-    if (esp_http_client_open(http, body_size) == ESP_OK) {
-        size_t sent = 0;
-        while (sent < body_size && time_left(http, deadline, STALL_MS)) {
-            const int n = esp_http_client_write(http, (const char *)body + sent, body_size - sent);
-            if (n <= 0) break;
-            sent += n;
-        }
+    const bool open = esp_http_client_open(http, photo ? TURN_TAG_BYTES + photo->size - 2 : 0) == ESP_OK;
+    bool sent = open;
+    if (photo) {
+        uint8_t tag[TURN_TAG_BYTES];
+        jpeg_turn_tag(photo->turn, tag);
+        sent = open && send_photo(http, tag, sizeof tag, deadline) &&
+               send_photo(http, photo->jpeg + 2, photo->size - 2, deadline);
+        viewfinder_release();  // the camera is free again before the server starts thinking
+    }
+    if (open) {
         // The server is thinking now, so silence is normal: wait as long as the deadline allows.
-        const int64_t length = sent == body_size && time_left(http, deadline, total_ms) ? esp_http_client_fetch_headers(http) : -1;
+        const int64_t length = sent && time_left(http, deadline, total_ms) ? esp_http_client_fetch_headers(http) : -1;
         const int status = esp_http_client_get_status_code(http);
         if (length > 0 && length <= (int64_t)cap && status == 200) {
             total = 0;
@@ -136,14 +154,14 @@ static bool load_clip(const cJSON *clips, const char *name, clip_audio_t *out)
     out->hand_count = load_cues(clip, "hands", &out->hands);
     uint8_t *wav = take(out->size);
     out->wav = wav;
-    return wav && request(url, NULL, 0, wav, out->size, DOWNLOAD_TOTAL_MS) == (int)out->size;
+    return wav && request(url, NULL, wav, out->size, DOWNLOAD_TOTAL_MS) == (int)out->size;
 }
 
 static bool load_quest(void)
 {
     char path[64];
     snprintf(path, sizeof path, "/quest/next?skip=%s", s_quest.id);  // ids are plain a-z and _
-    const int n = request(path, NULL, 0, s_json, JSON_BYTES - 1, DOWNLOAD_TOTAL_MS);
+    const int n = request(path, NULL, s_json, JSON_BYTES - 1, DOWNLOAD_TOTAL_MS);
     if (n <= 0) return false;
     s_json[n] = 0;
     cJSON *root = cJSON_Parse(s_json);
@@ -172,17 +190,13 @@ static bool load_quest(void)
 
 static event_t validate(int attempt)
 {
-    const uint8_t *jpeg;
-    size_t size = 0;
-    const bool have = viewfinder_frozen(&jpeg, &size) && size <= MAX_JPEG_BYTES;
-    if (have) memcpy(s_upload, jpeg, size);
-    viewfinder_release();  // before the network, so a child who wanders off mid-upload still has a camera
-    if (!have) return EV_RESULT_PRACTICE;
+    photo_t photo;  // sent straight from the camera's buffer: a second megabyte for a copy would not fit
+    if (!viewfinder_frozen(&photo)) return EV_RESULT_PRACTICE;
 
     event_t result = EV_RESULT_PRACTICE;  // if anything fails, the child still gets the lesson
     char path[96];
     snprintf(path, sizeof path, "/quest/validate?quest_id=%s&attempt=%d", s_quest.id, attempt);
-    const int n = request(path, s_upload, size, s_json, JSON_BYTES - 1, VALIDATE_TOTAL_MS);
+    const int n = request(path, &photo, s_json, JSON_BYTES - 1, VALIDATE_TOTAL_MS);
     if (n > 0) {
         s_json[n] = 0;
         cJSON *root = cJSON_Parse(s_json);
@@ -210,7 +224,7 @@ static int poll_locator(void)
     const unsigned reply = atomic_load(&s_locator_reply);
     char path[72], body[96];
     snprintf(path, sizeof path, "/locator/poll?ack=%u&phase=%u", reply >> 2, reply & 3);
-    const int n = request(path, NULL, 0, body, sizeof body - 1, 1000);
+    const int n = request(path, NULL, body, sizeof body - 1, 1000);
     if (n <= 0) {
         // A ring lasts 30 s at most. If the laptop vanished during one, stop checking every second.
         if (++misses >= 30) last = 0;
@@ -255,7 +269,12 @@ static void worker(void *arg)
 
 static void submit(job_t job) { xQueueSend(s_jobs, &job, portMAX_DELAY); }
 void net_load_quest(uint32_t tag) { submit((job_t){.type = JOB_QUEST, .tag = tag}); }
-void net_validate(uint32_t tag, int attempt) { submit((job_t){.type = JOB_VALIDATE, .tag = tag, .attempt = attempt}); }
+void net_validate(uint32_t tag, int attempt)
+{
+    atomic_store(&s_abandoned, false);
+    submit((job_t){.type = JOB_VALIDATE, .tag = tag, .attempt = attempt});
+}
+void net_abandon_photo(void) { atomic_store(&s_abandoned, true); }
 const quest_t *net_quest(void) { return &s_quest; }
 bool net_connected(void) { return atomic_load(&s_connected); }
 
@@ -303,10 +322,9 @@ bool net_start(void)
     }
     s_arena = heap_caps_aligned_alloc(16, QUEST_ARENA_BYTES, MALLOC_CAP_SPIRAM);
     s_json = heap_caps_malloc(JSON_BYTES, MALLOC_CAP_SPIRAM);
-    s_upload = heap_caps_malloc(MAX_JPEG_BYTES, MALLOC_CAP_SPIRAM);
     s_jobs = xQueueCreate(4, sizeof(job_t));
     const esp_timer_create_args_t timer = {.callback = connect_now, .name = "wifi_retry"};
-    if (!s_arena || !s_json || !s_upload || !s_jobs || esp_timer_create(&timer, &s_retry_timer) != ESP_OK) return false;
+    if (!s_arena || !s_json || !s_jobs || esp_timer_create(&timer, &s_retry_timer) != ESP_OK) return false;
     if (bsp_wifi_init() != ESP_OK) return false;
     esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi, NULL);
     esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi, NULL);

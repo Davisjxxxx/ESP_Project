@@ -24,6 +24,10 @@ int cues_at(const cue_t *cues, size_t count, uint32_t ms);
 
 bool jpeg_size(const uint8_t *data, size_t len, int *w, int *h);  // false if not baseline
 bool png_size(const uint8_t *data, size_t len, uint32_t *w, uint32_t *h);
+// The camera's photos are never re-compressed, so "this way up" travels in a tag that every photo program reads.
+// Write these bytes in place of the JPEG's first two. `turn` is clockwise quarter turns.
+#define TURN_TAG_BYTES 38
+void jpeg_turn_tag(int turn, uint8_t out[TURN_TAG_BYTES]);
 // Length of the first complete JPEG in an MJPEG stream, or 0 if more data is needed.
 // *resume remembers how far the search got, so each byte is examined once.
 size_t mjpeg_frame(const uint8_t *data, size_t len, size_t *resume);

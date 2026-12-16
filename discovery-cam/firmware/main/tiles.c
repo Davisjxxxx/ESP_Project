@@ -24,6 +24,7 @@ static const char *TAG = "tiles";
 #define ROOT SD_ROOT "/tiles"
 #define PHOTO_FOLDER "9_My photos"
 #define PHOTOS ROOT "/" PHOTO_FOLDER
+#define ORIGINALS SD_ROOT "/photos"  // full size, for looking at on a computer
 #define TILE_W 152
 #define TILE_H 104
 #define MAX_IMAGE_BYTES (4 * 1024 * 1024)  // a full phone photo
@@ -33,6 +34,13 @@ static const char *TAG = "tiles";
 static book_t *s_book;              // on screen; main task only
 static _Atomic(book_t *) s_fresh;   // finished by the loader, not yet on screen
 static TaskHandle_t s_loader;
+static atomic_bool s_reload;
+typedef struct {
+    size_t size;
+    int turn;
+    uint8_t jpeg[];
+} save_t;
+static _Atomic(save_t *) s_save;    // a photo on its way to the card
 static uint8_t *s_sound;  // the tile sound now playing
 
 static int by_name(const void *a, const void *b) { return strcasecmp(a, b); }
@@ -67,7 +75,7 @@ static bool load_tile(const char *folder, const char *name, tile_t *tile)
     snprintf(path, sizeof path, ROOT "/%s/%s", folder, name);
     size_t size;
     uint8_t *file = file_load(path, MAX_IMAGE_BYTES, &size);
-    uint16_t *pixels = file ? img_cover(file, size, TILE_W, TILE_H) : NULL;
+    uint16_t *pixels = file ? img_cover(file, size, TILE_W, TILE_H, 0) : NULL;
     free(file);
     if (!pixels) {
         ESP_LOGW(TAG, "skipped %s", path);
@@ -145,17 +153,90 @@ static book_t *read_book(void)
     return book;
 }
 
-// Large phone photos can take seconds each to shrink, so the card is never read on the main task.
+static bool write_file(const char *path, const void *head, size_t head_size, const void *body, size_t body_size)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    const bool written = fwrite(head, 1, head_size, f) == head_size && fwrite(body, 1, body_size, f) == body_size;
+    const bool closed = fclose(f) == 0;
+    if (written && closed) return true;
+    unlink(path);
+    return false;
+}
+
+static bool exists(const char *path) { struct stat st; return stat(path, &st) == 0; }
+
+// Photos are numbered without gaps, so the next number can be found without reading a long folder.
+static int next_original(void)
+{
+    char path[sizeof(ORIGINALS) + 40];
+    int low = 0, high = 1;
+    #define TAKEN(n) (snprintf(path, sizeof path, ORIGINALS "/Photo_%04d.jpg", n), exists(path))
+    while (high < 9999 && TAKEN(high)) { low = high; high = high * 2 < 9999 ? high * 2 : 9999; }
+    while (high - low > 1) {
+        const int mid = (low + high) / 2;
+        if (TAKEN(mid)) low = mid;
+        else high = mid;
+    }
+    #undef TAKEN
+    return high;
+}
+
+// A tile for Talk, small enough to load in an instant, plus the untouched full-size photo.
+static bool save_photo(const save_t *photo)
+{
+    if (!exists(SD_ROOT)) return false;
+    mkdir(ROOT, 0775);
+    mkdir(PHOTOS, 0775);
+    mkdir(ORIGINALS, 0775);
+    char tile[sizeof(PHOTOS) + 40], original[sizeof(ORIGINALS) + 40];
+    int slot = 1;
+    do snprintf(tile, sizeof tile, PHOTOS "/%d_Photo %d.jpg", slot, slot);
+    while (exists(tile) && ++slot <= TILES_PER_PAGE);
+    if (slot > TILES_PER_PAGE) return false;  // six already; a grown-up removes some on a computer
+
+    size_t small_size = 0;
+    uint16_t *pixels = img_cover(photo->jpeg, photo->size, TILE_W * 2, TILE_H * 2, photo->turn);
+    uint8_t *small = pixels ? img_to_jpeg(pixels, TILE_W * 2, TILE_H * 2, &small_size) : NULL;
+    free(pixels);
+    uint8_t tag[TURN_TAG_BYTES];
+    jpeg_turn_tag(photo->turn, tag);
+    snprintf(original, sizeof original, ORIGINALS "/Photo_%04d.jpg", next_original());
+    bool ok = small && write_file(original, tag, sizeof tag, photo->jpeg + 2, photo->size - 2);
+    if (ok && !write_file(tile, small, small_size, "", 0)) {
+        unlink(original);
+        ok = false;
+    }
+    free(small);
+    ESP_LOGI(TAG, "%s: %s, %u KB", original, ok ? "saved" : "not saved", (unsigned)(photo->size / 1024));
+    return ok;
+}
+
+// The card is slow, and a full-size photo is about a megabyte, so it is never touched on the main task.
 static void loader(void *arg)
 {
     (void)arg;
     while (true) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // several requests while busy become one
+        save_t *photo = atomic_exchange(&s_save, NULL);
+        if (photo) {
+            const bool ok = save_photo(photo);
+            free(photo);
+            if (ok) atomic_store(&s_reload, true);
+            app_post(EV_PHOTO_SAVED, ok, 0);
+        }
+        if (!atomic_exchange(&s_reload, false)) continue;
         book_t *book = read_book();
         if (!book) continue;
         free_book(atomic_exchange(&s_fresh, book));
         app_post(EV_BOOK_READY, 0, 0);
     }
+}
+
+static void tiles_reload(void)
+{
+    atomic_store(&s_reload, true);
+    xTaskNotifyGive(s_loader);
 }
 
 bool tiles_start(void)
@@ -165,7 +246,6 @@ bool tiles_start(void)
     return true;
 }
 
-void tiles_reload(void) { xTaskNotifyGive(s_loader); }
 bool tiles_ready(void) { return atomic_load(&s_fresh) != NULL; }
 
 void tiles_show(void)
@@ -197,22 +277,15 @@ void tiles_say(int index)
         if (asset_sound("i_want_this", &wav, &size)) audio_play(wav, size, 0);
 }
 
-bool tiles_add_photo(const uint8_t *jpeg, size_t size)
+bool tiles_save_photo(const uint8_t *jpeg, size_t size, int turn)
 {
-    struct stat st;
-    if (stat(SD_ROOT, &st) != 0) return false;
-    mkdir(ROOT, 0775);
-    mkdir(PHOTOS, 0775);
-    for (int i = 1; i <= TILES_PER_PAGE; i++) {
-        char path[sizeof(PHOTOS) + 24];
-        snprintf(path, sizeof path, PHOTOS "/%d_Photo %d.jpg", i, i);
-        if (stat(path, &st) == 0) continue;
-        FILE *f = fopen(path, "wb");
-        if (!f) return false;
-        const bool written = fwrite(jpeg, 1, size, f) == size;
-        const bool closed = fclose(f) == 0;
-        if (!written || !closed) { unlink(path); return false; }
-        return true;
-    }
-    return false;  // six already; a grown-up removes some on a computer
+    if (!s_loader || size < 4) return false;
+    save_t *photo = heap_caps_malloc(sizeof *photo + size, MALLOC_CAP_SPIRAM);
+    if (!photo) return false;
+    photo->size = size;
+    photo->turn = turn;
+    memcpy(photo->jpeg, jpeg, size);
+    free(atomic_exchange(&s_save, photo));
+    xTaskNotifyGive(s_loader);
+    return true;
 }

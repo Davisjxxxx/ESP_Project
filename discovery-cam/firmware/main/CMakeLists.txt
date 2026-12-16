@@ -1,5 +1,6 @@
 idf_component_register(
     SRCS main.c fsm.c media.c ui.c assets.c assets.S audio.c img.c viewfinder.c tiles.c net.c clip.c
+         turn.c motion.c prefs.c screen.c
     INCLUDE_DIRS .
     PRIV_REQUIRES esp32_s3_touch_lcd_3_5b esp32-camera lvgl esp_new_jpeg
                   esp_http_client esp_wifi esp_event esp_timer nvs_flash json fatfs)
